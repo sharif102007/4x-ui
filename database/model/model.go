@@ -35,6 +35,7 @@ type Inbound struct {
 	Total                int64                `json:"total" form:"total"`
 	AllTime              int64                `json:"allTime" form:"allTime" gorm:"default:0"`
 	TrafficReset         string               `json:"trafficReset" form:"trafficReset" gorm:"default:never"`
+	QuotaBlocked         bool                 `json:"-" gorm:"default:false"`
 	LastTrafficResetTime int64                `json:"lastTrafficResetTime" form:"lastTrafficResetTime" gorm:"default:0"`
 	Remark               string               `json:"remark" form:"remark"`
 	Enable               bool                 `json:"enable" form:"enable"`

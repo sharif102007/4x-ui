@@ -33,7 +33,7 @@
   .ssh-item-title { font-size: 17px; font-weight: 600; word-break: break-word; }
   .ssh-row { display: grid; grid-template-columns: 92px 1fr; gap: 8px; margin: 7px 0; align-items: start; }
   .ssh-label { opacity: .62; }
-  .ssh-value { word-break: break-word; }
+  .ssh-value { min-width: 0; word-break: break-word; }
   .ssh-config-list { display: flex; flex-direction: column; gap: 8px; }
   .ssh-actions-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; margin-top: 12px; }
   .ssh-actions-grid .ant-btn { width: 100%; }
@@ -149,7 +149,7 @@
                   <a-tag :color="rec.enable ? 'green' : 'red'">[[ rec.enable ? 'active' : 'disabled' ]]</a-tag>
                 </template>
                 <template slot="expiry" slot-scope="_, rec">
-                  [[ rec.expiryTime ? fmtMs(rec.expiryTime) : 'Never' ]]
+                  [[ rec.expiryTime ? expiryDate(rec.expiryTime) : 'Never' ]]
                 </template>
                 <template slot="traffic" slot-scope="_, rec">
                   <a-tag color="purple">[[ fmtBytes(rec.trafficUsed) ]] / [[ rec.trafficLimit ? fmtBytes(rec.trafficLimit) : 'Unlimited' ]]</a-tag>
@@ -159,12 +159,13 @@
                 </template>
                 <template slot="configs" slot-scope="_, rec">
                   <div class="ssh-config-list">
-                    <div v-for="cfg in buildConfigs(rec)" :key="cfg.label">
+                    <div v-for="cfg in buildConfigs(rec)" :key="cfg.id">
                       <a-input class="ssh-config-input" :value="cfg.full" readonly>
-                        <a-button slot="addonAfter" icon="copy" @click="copyText(cfg.full)"></a-button>
+                        <a-button slot="addonAfter" icon="copy" aria-label="Copy full SSH config" @click.stop="copyText(cfg.full)"></a-button>
                       </a-input>
                     </div>
-                    <span v-if="!buildConfigs(rec).length" style="opacity:.5">No active inbound</span>
+                    <a-button v-if="buildConfigs(rec).length > 1" size="small" @click.stop="copyAll(rec)">Copy all</a-button>
+                      <span v-if="!buildConfigs(rec).length" style="opacity:.65">[[ rec.password ? 'No active inbound' : 'Password unavailable' ]]</span>
                   </div>
                 </template>
                 <template slot="createdAt" slot-scope="text">[[ fmtMs(text) ]]</template>
@@ -187,19 +188,20 @@
                     <div class="ssh-item-title">[[ rec.username ]]</div>
                     <a-tag :color="rec.enable ? 'green' : 'red'">[[ rec.enable ? 'active' : 'disabled' ]]</a-tag>
                   </div>
-                  <div class="ssh-row"><div class="ssh-label">Expiry</div><div class="ssh-value">[[ rec.expiryTime ? fmtMs(rec.expiryTime) : 'Never' ]]</div></div>
+                  <div class="ssh-row"><div class="ssh-label">Expiry</div><div class="ssh-value">[[ rec.expiryTime ? expiryDate(rec.expiryTime) : 'Never' ]]</div></div>
                   <div class="ssh-row"><div class="ssh-label">Traffic</div><div class="ssh-value"><a-tag color="purple">[[ fmtBytes(rec.trafficUsed) ]] / [[ rec.trafficLimit ? fmtBytes(rec.trafficLimit) : 'Unlimited' ]]</a-tag></div></div>
                   <div class="ssh-row"><div class="ssh-label">Speed</div><div class="ssh-value">[[ rec.speedLimit ? ('↓ ' + rec.downloadMbps + ' / ↑ ' + rec.uploadMbps + ' Mbps') : 'Unlimited' ]]</div></div>
                   <div class="ssh-row"><div class="ssh-label">Note</div><div class="ssh-value">[[ rec.note || '-' ]]</div></div>
                   <div class="ssh-row">
                     <div class="ssh-label">Configs</div>
                     <div class="ssh-value ssh-config-list">
-                      <div v-for="cfg in buildConfigs(rec)" :key="cfg.label">
+                      <div v-for="cfg in buildConfigs(rec)" :key="cfg.id">
                         <a-input class="ssh-config-input" :value="cfg.full" readonly>
-                          <a-button slot="addonAfter" icon="copy" @click="copyText(cfg.full)"></a-button>
+                          <a-button slot="addonAfter" icon="copy" aria-label="Copy full SSH config" @click.stop="copyText(cfg.full)"></a-button>
                         </a-input>
                       </div>
-                      <span v-if="!buildConfigs(rec).length" style="opacity:.5">No active inbound</span>
+                      <a-button v-if="buildConfigs(rec).length > 1" size="small" @click.stop="copyAll(rec)">Copy all</a-button>
+                      <span v-if="!buildConfigs(rec).length" style="opacity:.65">[[ rec.password ? 'No active inbound' : 'Password unavailable' ]]</span>
                     </div>
                   </div>
                   <div class="ssh-actions-grid">
@@ -354,6 +356,10 @@
     </a-form>
   </a-modal>
 
+  <a-modal :class="themeSwitcher.currentTheme" title="Copy SSH config" :visible="!!manualCopy" :footer="null" @cancel="manualCopy = ''" :destroy-on-close="true">
+    <p>Automatic copy was blocked. Long press and select all, then copy.</p>
+    <textarea aria-label="Full SSH config" readonly rows="5" :value="manualCopy" @focus="$event.target.select()" style="width:100%;font-size:16px;background:transparent;color:inherit;overflow-wrap:anywhere"></textarea>
+  </a-modal>
 </a-layout>
 
 {{template "js" .}}
@@ -366,6 +372,7 @@ new Vue({
   data: {
     siderDrawer,
     themeSwitcher,
+    manualCopy: '',
     activeTab: 'inbounds',
     inbounds: [],
     users: [],
@@ -417,6 +424,10 @@ new Vue({
     modeColor(m) {
       return { normal_ssh: 'blue', ssh_payload_only: 'orange', ssh_tls_sni: 'green', ssh_tls_payload: 'purple' }[m] || 'default';
     },
+    expiryDate(ms) {
+      // Keep the local calendar date for legacy non-midnight UTC values.
+      return (ms % 86400000 ? moment(ms) : moment.utc(ms)).format('YYYY-MM-DD');
+    },
     fmtMs(ms) {
       if (!ms) return '-';
       return moment(ms).format('YYYY-MM-DD HH:mm');
@@ -434,13 +445,42 @@ new Vue({
       return this.inbounds
         .filter(ib => ib.enable)
         .map(ib => ({
-          label: ib.name,
-          full:  ib.host + ':' + ib.listenPort + '@' + user.username + ':' + user.password,
+          id: ib.id,
+          full:  (ib.host || location.hostname) + ':' + ib.listenPort + '@' + user.username + ':' + user.password,
         }));
     },
-    copyText(text) {
-      ClipboardManager.copyText(text)
-        .then(ok => this.$message[ok ? 'success' : 'error'](ok ? 'Copied' : 'Copy failed'));
+    copyAll(user) {
+      return this.copyText(this.buildConfigs(user).map(c => c.full).join('\n'));
+    },
+    async copyText(text) {
+      if (!text) return;
+      try {
+        if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          this.$message.success('Copied');
+          return;
+        }
+      } catch (_) { /* Try a native selection when clipboard permission is denied. */ }
+      const field = document.createElement('textarea');
+      field.value = text;
+      field.readOnly = true;
+      field.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px;';
+      const previous = document.activeElement;
+      let copied = false;
+      try {
+        document.body.appendChild(field);
+        field.focus();
+        field.select();
+        field.setSelectionRange(0, field.value.length);
+        copied = document.execCommand('copy');
+      } catch (_) {
+        copied = false;
+      } finally {
+        field.remove();
+        if (previous && previous.focus) previous.focus();
+      }
+      if (copied) this.$message.success('Copied');
+      else this.manualCopy = text;
     },
     openInboundModal(rec) {
       this.inboundModal.editing = !!rec;
@@ -484,7 +524,8 @@ new Vue({
       if (rec) {
         this.userForm = {
           id: rec.id, username: rec.username, password: rec.password || '', enable: !!rec.enable,
-          expiryMoment: rec.expiryTime ? moment(rec.expiryTime).format('YYYY-MM-DD') : '',
+          originalDate: rec.expiryTime ? this.expiryDate(rec.expiryTime) : '', originalMs: rec.expiryTime || 0,
+          expiryMoment: rec.expiryTime ? this.expiryDate(rec.expiryTime) : '',
           note: rec.note || '', trafficUsed: rec.trafficUsed || 0,
           totalFlowGB: rec.trafficLimit ? +(rec.trafficLimit / 1073741824).toFixed(2) : 0,
           resetFlow: rec.resetFlow || 'never', speedLimit: !!rec.speedLimit,
@@ -504,7 +545,7 @@ new Vue({
         username:   this.userForm.username,
         enable:     !!this.userForm.enable,
         password:   this.userForm.password,
-        expiryTime: this.userForm.expiryMoment ? moment(this.userForm.expiryMoment, 'YYYY-MM-DD').valueOf() : 0,
+        expiryTime: this.userForm.expiryMoment === this.userForm.originalDate ? this.userForm.originalMs : this.userForm.expiryMoment ? moment.utc(this.userForm.expiryMoment, 'YYYY-MM-DD', true).valueOf() : 0,
         note:       this.userForm.note || '',
         trafficLimit: Math.round(Number(this.userForm.totalFlowGB || 0) * 1073741824),
         resetFlow: this.userForm.resetFlow || 'never',

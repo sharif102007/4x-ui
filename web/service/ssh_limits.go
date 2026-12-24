@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -23,11 +24,15 @@ import (
 const sshNftTable = "fourxui_ssh"
 
 var (
-	sshLimitStop       chan struct{}
-	sshLimitWG         sync.WaitGroup
-	sshCounterMu       sync.Mutex
-	sshLastBytes       = map[int]int64{}
-	sshPolicyMu        sync.Mutex
+	sshLimitStop   chan struct{}
+	sshLimitWG     sync.WaitGroup
+	sshPollMu      sync.Mutex
+	sshLifecycleMu sync.Mutex
+	uidCache       map[string]int
+	uidFileTime    time.Time
+	uidExpiry      time.Time
+	sshLastBytes   = map[int]int64{}
+
 	sshPolicySignature string
 	// One table dump contains every named counter. The old implementation ran
 	// two `nft` processes per user every five seconds, which caused periodic CPU
@@ -66,16 +71,36 @@ func validateUserLimits(u *model.SshUser) error {
 }
 
 func (s *SshManagerService) ResetUserTraffic(id int) error {
-	now := time.Now().UnixMilli()
-	if err := database.GetDB().Model(&model.SshUser{}).Where("id = ?", id).Updates(map[string]any{"traffic_used": 0, "last_reset_time": now}).Error; err != nil {
+	sshPollMu.Lock()
+	defer sshPollMu.Unlock()
+	var u model.SshUser
+	if err := database.GetDB().First(&u, id).Error; err != nil {
 		return err
 	}
-	sshCounterMu.Lock()
-	delete(sshLastBytes, id)
-	sshCounterMu.Unlock()
-	sshPolicyMu.Lock()
-	sshPolicySignature = ""
-	sshPolicyMu.Unlock()
+	totals, err := readAllSSHBytes()
+	if err != nil && sshPolicySignature != "" {
+		return fmt.Errorf("read counters before reset: %w", err)
+	}
+	return s.resetUsage(&u, totals, time.Now())
+}
+func (s *SshManagerService) resetUsage(u *model.SshUser, totals map[int]int64, now time.Time) error {
+	if err := database.GetDB().Model(&model.SshUser{}).Where("id = ?", u.Id).Updates(map[string]any{"traffic_used": 0, "last_reset_time": now.UnixMilli()}).Error; err != nil {
+		return err
+	}
+	if total, ok := totals[u.Id]; ok {
+		sshLastBytes[u.Id] = total
+	} else {
+		delete(sshLastBytes, u.Id)
+	}
+	u.TrafficUsed = 0
+	u.LastResetTime = now.UnixMilli()
+	if u.QuotaBlocked && !u.Enable && (u.ExpiryTime <= 0 || now.UnixMilli() < u.ExpiryTime) {
+		if err := s.setUserState(u.Id, true, false); err != nil {
+			return err
+		}
+		u.Enable = true
+		u.QuotaBlocked = false
+	}
 	return nil
 }
 
@@ -101,11 +126,47 @@ func shouldReset(u *model.SshUser, now time.Time) bool {
 }
 
 func userUID(name string) (int, error) {
-	out, err := exec.Command("id", "-u", name).CombinedOutput()
-	if err != nil {
-		return 0, fmt.Errorf("lookup uid for %s: %w (%s)", name, err, strings.TrimSpace(string(out)))
+	if uid, ok := uidCache[name]; ok {
+		return uid, nil
 	}
-	return strconv.Atoi(strings.TrimSpace(string(out)))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "id", "-u", name).Output()
+	if err != nil {
+		return 0, fmt.Errorf("lookup uid for %s: %w", name, err)
+	}
+	uid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err == nil && uidCache != nil {
+		uidCache[name] = uid
+	}
+	return uid, err
+}
+
+// One passwd scan on first use, account changes or expiry. NSS-only accounts use id.
+func refreshUIDs() {
+	info, err := os.Stat("/etc/passwd")
+	if err == nil && uidCache != nil && uidFileTime.Equal(info.ModTime()) && time.Now().Before(uidExpiry) {
+		return
+	}
+	uidCache = map[string]int{}
+	uidExpiry = time.Now().Add(5 * time.Minute)
+	if err != nil {
+		return
+	}
+	uidFileTime = info.ModTime()
+	data, err := os.ReadFile("/etc/passwd")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		parts := strings.SplitN(line, ":", 4)
+		if len(parts) < 4 {
+			continue
+		}
+		if uid, err := strconv.Atoi(parts[2]); err == nil {
+			uidCache[parts[0]] = uid
+		}
+	}
 }
 
 func sshMark(id int) int { return 0x100000 + id }
@@ -164,6 +225,7 @@ func applyNftTable(name, script string) error {
 }
 
 func buildSSHPolicy(users []model.SshUser) (string, string, error) {
+	refreshUIDs()
 	sort.Slice(users, func(i, j int) bool { return users[i].Id < users[j].Id })
 	var declarations, outputRules, inputRules strings.Builder
 	var signature strings.Builder
@@ -200,8 +262,7 @@ func ensureSSHPolicy(users []model.SshUser) bool {
 		logger.Warningf("ssh-manager: build bandwidth policy: %v", err)
 		return false
 	}
-	sshPolicyMu.Lock()
-	defer sshPolicyMu.Unlock()
+
 	if sig == sshPolicySignature {
 		return false
 	}
@@ -210,9 +271,10 @@ func ensureSSHPolicy(users []model.SshUser) bool {
 		return false
 	}
 	sshPolicySignature = sig
-	sshCounterMu.Lock()
 	sshLastBytes = map[int]int64{}
-	sshCounterMu.Unlock()
+	for _, u := range users {
+		sshLastBytes[u.Id] = 0
+	}
 	logger.Infof("ssh-manager: applied traffic and speed policy for %d users", len(users))
 
 	// Tell the shaper whether any SSH user still needs real queueing. Counters
@@ -258,71 +320,83 @@ func readAllSSHBytes() (map[int]int64, error) {
 }
 
 func (s *SshManagerService) reconcileUserLimits() {
+	sshPollMu.Lock()
+	defer sshPollMu.Unlock()
 	var users []model.SshUser
-	if err := database.GetDB().Find(&users).Error; err != nil {
-		logger.Warningf("ssh-manager: load limit users: %v", err)
+	if err := database.GetDB().Omit("password_enc", "note").Find(&users).Error; err != nil {
+		logger.Warning("ssh-manager: load users: ", err)
+		return
+	}
+	if len(users) == 0 && sshPolicySignature == "" {
 		return
 	}
 	now := time.Now()
-	for i := range users {
-		if shouldReset(&users[i], now) {
-			_ = s.ResetUserTraffic(users[i].Id)
-			users[i].TrafficUsed = 0
-			users[i].LastResetTime = now.UnixMilli()
+	totals, readErr := readAllSSHBytes()
+	// A missing table can be recreated. A transient read failure must not erase counters.
+	if readErr != nil && sshPolicySignature != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, "nft", "list", "tables").Output()
+		cancel()
+		if err == nil && !strings.Contains(string(out), "table inet "+sshNftTable) {
+			sshPolicySignature = ""
 		}
 	}
-	ensureSSHPolicy(users)
-	counterTotals, counterErr := readAllSSHBytes()
+	saved := readErr == nil || sshPolicySignature == ""
 	for i := range users {
 		u := &users[i]
-		// A failed nft read must not be treated as a zero counter. Doing that
-		// resets the baseline and double-counts the whole counter on the next
-		// successful poll, potentially locking a user before their real quota.
-		if counterErr == nil {
-			total := counterTotals[u.Id]
-			sshCounterMu.Lock()
-			prev, ok := sshLastBytes[u.Id]
-			sshLastBytes[u.Id] = total
-			sshCounterMu.Unlock()
-			if ok && total >= prev {
-				delta := total - prev
-				if delta > 0 {
-					if err := database.GetDB().Model(&model.SshUser{}).Where("id = ?", u.Id).UpdateColumn("traffic_used", gorm.Expr("traffic_used + ?", delta)).Error; err != nil {
-						logger.Warningf("ssh-manager: save traffic for %s: %v", u.Username, err)
-					}
-					u.TrafficUsed += delta
-				}
+		if shouldReset(u, now) && (readErr == nil || sshPolicySignature == "") {
+			if err := s.resetUsage(u, totals, now); err != nil {
+				logger.Warning("ssh reset: ", err)
+				saved = false
+				continue
+			}
+		} else if total, found := totals[u.Id]; readErr == nil && found {
+			if err := accountSSHBytes(u, total); err != nil {
+				saved = false
+				logger.Warning("ssh counters: ", err)
 			}
 		}
-		if u.Enable && u.TrafficLimit > 0 && u.TrafficUsed >= u.TrafficLimit {
-			if err := s.SetUserEnable(u.Id, false); err == nil {
-				logger.Infof("ssh-manager: disabled %s after traffic limit", u.Username)
-			} else {
-				logger.Warningf("ssh-manager: disable %s after traffic limit: %v", u.Username, err)
+		expired := u.ExpiryTime > 0 && now.UnixMilli() >= u.ExpiryTime
+		exhausted := u.TrafficLimit > 0 && u.TrafficUsed >= u.TrafficLimit
+		if u.Enable && (expired || exhausted) {
+			if err := s.setUserState(u.Id, false, exhausted && !expired); err != nil {
+				logger.Warning("ssh disable: ", err)
 			}
-			continue
-		}
-		// Expiry was previously handed to the OS alone (chage), so an expired
-		// account could no longer log in while the panel still displayed it as
-		// Enabled - the state the operator sees disagreed with the state the
-		// host enforces. Mirroring it into the panel keeps the two in step and
-		// makes SetUserEnable lock the account explicitly rather than relying
-		// on the shadow expiry field.
-		if u.Enable && u.ExpiryTime > 0 && now.UnixMilli() >= u.ExpiryTime {
-			if err := s.SetUserEnable(u.Id, false); err == nil {
-				logger.Infof("ssh-manager: disabled %s after expiry", u.Username)
-			} else {
-				logger.Warningf("ssh-manager: disable %s after expiry: %v", u.Username, err)
+		} else if u.QuotaBlocked && !u.Enable && !expired && !exhausted && u.TrafficUsed == 0 {
+			if err := s.setUserState(u.Id, true, false); err != nil {
+				logger.Warning("ssh enable: ", err)
 			}
 		}
 	}
+	if saved {
+		ensureSSHPolicy(users)
+	}
+}
+func accountSSHBytes(u *model.SshUser, total int64) error {
+	prev, ok := sshLastBytes[u.Id]
+	if ok && total > prev {
+		delta := total - prev
+		res := database.GetDB().Model(&model.SshUser{}).Where("id=?", u.Id).UpdateColumn("traffic_used", gorm.Expr("traffic_used + ?", delta))
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		u.TrafficUsed += delta
+	}
+	sshLastBytes[u.Id] = total
+	return nil
 }
 
 func (s *SshManagerService) startLimitRuntime() {
+	sshLifecycleMu.Lock()
+	defer sshLifecycleMu.Unlock()
 	if sshLimitStop != nil {
 		return
 	}
 	sshLimitStop = make(chan struct{})
+	stop := sshLimitStop
 	sshLimitWG.Add(1)
 	go func() {
 		defer sshLimitWG.Done()
@@ -333,7 +407,7 @@ func (s *SshManagerService) startLimitRuntime() {
 			select {
 			case <-t.C:
 				s.reconcileUserLimits()
-			case <-sshLimitStop:
+			case <-stop:
 				return
 			}
 		}
@@ -341,6 +415,8 @@ func (s *SshManagerService) startLimitRuntime() {
 }
 
 func stopLimitRuntime() {
+	sshLifecycleMu.Lock()
+	defer sshLifecycleMu.Unlock()
 	if sshLimitStop != nil {
 		close(sshLimitStop)
 		waitWithTimeout(&sshLimitWG, "ssh limit poller")

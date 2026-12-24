@@ -1,14 +1,19 @@
 package job
 
 import (
+	"github.com/sharif102007/4x-ui/v2/database"
 	"github.com/sharif102007/4x-ui/v2/logger"
 	"github.com/sharif102007/4x-ui/v2/web/service"
+	"github.com/sharif102007/4x-ui/v2/xray"
 )
 
 type XrayTrafficJob struct {
-	xrayService     service.XrayService
-	inboundService  service.InboundService
-	outboundService service.OutboundService
+	xrayService    service.XrayService
+	inboundService service.InboundService
+	generation     uint64
+	pending        bool
+	traffic        []*xray.Traffic
+	clients        []*xray.ClientTraffic
 }
 
 func NewXrayTrafficJob() *XrayTrafficJob {
@@ -16,22 +21,33 @@ func NewXrayTrafficJob() *XrayTrafficJob {
 }
 
 func (j *XrayTrafficJob) Run() {
-	if !j.xrayService.IsXrayRunning() {
+	gen := database.Generation.Load()
+	if j.generation != gen {
+		j.pending = false
+		j.traffic = nil
+		j.clients = nil
+		j.generation = gen
+	}
+	if !j.pending {
+		if !j.xrayService.IsXrayRunning() {
+			return
+		}
+		var err error
+		j.traffic, j.clients, err = j.xrayService.GetXrayTraffic()
+		if err != nil {
+			return
+		}
+		j.pending = true
+	}
+	err, restart := j.inboundService.AddTraffic(j.traffic, j.clients)
+	if err != nil {
+		logger.Warning("traffic batch retained for retry: ", err)
 		return
 	}
-	traffics, clientTraffics, err := j.xrayService.GetXrayTraffic()
-	if err != nil {
-		return
-	}
-	err, needRestart0 := j.inboundService.AddTraffic(traffics, clientTraffics)
-	if err != nil {
-		logger.Warning("add inbound traffic failed:", err)
-	}
-	err, needRestart1 := j.outboundService.AddTraffic(traffics, clientTraffics)
-	if err != nil {
-		logger.Warning("add outbound traffic failed:", err)
-	}
-	if needRestart0 || needRestart1 {
+	j.pending = false
+	j.traffic = nil
+	j.clients = nil
+	if restart {
 		j.xrayService.SetToNeedRestart()
 	}
 }

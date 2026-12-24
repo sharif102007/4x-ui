@@ -14,29 +14,36 @@ import (
 	"github.com/sharif102007/4x-ui/v2/database"
 	"github.com/sharif102007/4x-ui/v2/database/model"
 	"github.com/sharif102007/4x-ui/v2/logger"
+	"github.com/sharif102007/4x-ui/v2/web/service"
 	"github.com/sharif102007/4x-ui/v2/xray"
 )
 
 type CheckClientIpJob struct {
-	lastClear     int64
-	disAllowedIps []string
+	lastClear int64
+	nextCheck time.Time
+	installed bool
+	limits    map[string]int
 }
 
-var job *CheckClientIpJob
-
-func NewCheckClientIpJob() *CheckClientIpJob {
-	job = new(CheckClientIpJob)
-	return job
-}
-
+func NewCheckClientIpJob() *CheckClientIpJob { return new(CheckClientIpJob) }
 func (j *CheckClientIpJob) Run() {
 	if j.lastClear == 0 {
 		j.lastClear = time.Now().Unix()
 	}
 
 	shouldClearAccessLog := false
-	iplimitActive := j.hasLimitIp()
-	f2bInstalled := j.checkFail2BanInstalled()
+	limits, err := service.ClientIPLimits()
+	if err != nil {
+		logger.Warning("client IP index: ", err)
+		return
+	}
+	j.limits = limits
+	iplimitActive := len(limits) > 0
+	if iplimitActive && time.Now().After(j.nextCheck) {
+		j.installed = j.checkFail2BanInstalled()
+		j.nextCheck = time.Now().Add(time.Minute)
+	}
+	f2bInstalled := j.installed
 	isAccessLogAvailable := j.checkAccessLogAvailable(iplimitActive)
 
 	if iplimitActive {
@@ -56,52 +63,29 @@ func (j *CheckClientIpJob) Run() {
 
 func (j *CheckClientIpJob) clearAccessLog() {
 	logAccessP, err := os.OpenFile(xray.GetAccessPersistentLogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	j.checkError(err)
-
-	accessLogPath, err := xray.GetAccessLogPath()
-	j.checkError(err)
-
-	file, err := os.Open(accessLogPath)
-	j.checkError(err)
-
-	_, err = io.Copy(logAccessP, file)
-	j.checkError(err)
-
-	logAccessP.Close()
-	file.Close()
-
-	err = os.Truncate(accessLogPath, 0)
-	j.checkError(err)
-	j.lastClear = time.Now().Unix()
-}
-
-func (j *CheckClientIpJob) hasLimitIp() bool {
-	db := database.GetDB()
-	var inbounds []*model.Inbound
-
-	err := db.Model(model.Inbound{}).Find(&inbounds).Error
 	if err != nil {
-		return false
+		j.checkError(err)
+		return
 	}
-
-	for _, inbound := range inbounds {
-		if inbound.Settings == "" {
-			continue
-		}
-
-		settings := map[string][]model.Client{}
-		json.Unmarshal([]byte(inbound.Settings), &settings)
-		clients := settings["clients"]
-
-		for _, client := range clients {
-			limitIp := client.LimitIP
-			if limitIp > 0 {
-				return true
-			}
-		}
+	defer logAccessP.Close()
+	accessLogPath, err := xray.GetAccessLogPath()
+	if err != nil {
+		return
 	}
-
-	return false
+	file, err := os.Open(accessLogPath)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	if _, err = io.Copy(logAccessP, file); err != nil {
+		j.checkError(err)
+		return
+	}
+	if err = os.Truncate(accessLogPath, 0); err != nil {
+		j.checkError(err)
+		return
+	}
+	j.lastClear = time.Now().Unix()
 }
 
 func (j *CheckClientIpJob) processLogFile() bool {
@@ -110,7 +94,10 @@ func (j *CheckClientIpJob) processLogFile() bool {
 	emailRegex := regexp.MustCompile(`email: (.+)$`)
 
 	accessLogPath, _ := xray.GetAccessLogPath()
-	file, _ := os.Open(accessLogPath)
+	file, err := os.Open(accessLogPath)
+	if err != nil {
+		return false
+	}
 	defer file.Close()
 
 	inboundClientIps := make(map[string]map[string]struct{}, 100)
@@ -142,6 +129,9 @@ func (j *CheckClientIpJob) processLogFile() bool {
 		inboundClientIps[email][ip] = struct{}{}
 	}
 
+	if scanner.Err() != nil {
+		return false
+	}
 	shouldCleanLog := false
 	for email, uniqueIps := range inboundClientIps {
 
@@ -151,13 +141,39 @@ func (j *CheckClientIpJob) processLogFile() bool {
 		}
 		sort.Strings(ips)
 
-		clientIpsRecord, err := j.getInboundClientIps(email)
-		if err != nil {
-			j.addInboundClientIps(email, ips)
+		record, err := j.getInboundClientIps(email)
+		if database.IsNotFound(err) {
+			record = &model.InboundClientIps{ClientEmail: email}
+		} else if err != nil {
 			continue
 		}
-
-		shouldCleanLog = j.updateInboundClientIps(clientIpsRecord, email, ips) || shouldCleanLog
+		data, err := json.Marshal(ips)
+		if err != nil {
+			continue
+		}
+		if string(data) != record.Ips {
+			record.Ips = string(data)
+			if err = database.GetDB().Save(record).Error; err != nil {
+				logger.Warning("save IPs: ", err)
+				continue
+			}
+		}
+		limit := j.limits[email]
+		if limit <= 0 {
+			continue
+		}
+		if len(ips) > limit {
+			out, err := os.OpenFile(xray.GetIPLimitLogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+			if err != nil {
+				return false
+			}
+			logIP := log.New(out, "", log.LstdFlags)
+			for _, ip := range ips[limit:] {
+				logIP.Printf("[LIMIT_IP] Email = %s || SRC = %s", email, ip)
+			}
+			out.Close()
+		}
+		shouldCleanLog = true
 	}
 
 	return shouldCleanLog
@@ -200,111 +216,4 @@ func (j *CheckClientIpJob) getInboundClientIps(clientEmail string) (*model.Inbou
 		return nil, err
 	}
 	return InboundClientIps, nil
-}
-
-func (j *CheckClientIpJob) addInboundClientIps(clientEmail string, ips []string) error {
-	inboundClientIps := &model.InboundClientIps{}
-	jsonIps, err := json.Marshal(ips)
-	j.checkError(err)
-
-	inboundClientIps.ClientEmail = clientEmail
-	inboundClientIps.Ips = string(jsonIps)
-
-	db := database.GetDB()
-	tx := db.Begin()
-
-	defer func() {
-		if err == nil {
-			tx.Commit()
-		} else {
-			tx.Rollback()
-		}
-	}()
-
-	err = tx.Save(inboundClientIps).Error
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (j *CheckClientIpJob) updateInboundClientIps(inboundClientIps *model.InboundClientIps, clientEmail string, ips []string) bool {
-	jsonIps, err := json.Marshal(ips)
-	if err != nil {
-		logger.Error("failed to marshal IPs to JSON:", err)
-		return false
-	}
-
-	inboundClientIps.ClientEmail = clientEmail
-	inboundClientIps.Ips = string(jsonIps)
-
-	inbound, err := j.getInboundByEmail(clientEmail)
-	if err != nil {
-		logger.Errorf("failed to fetch inbound settings for email %s: %s", clientEmail, err)
-		return false
-	}
-
-	if inbound.Settings == "" {
-		logger.Debug("wrong data:", inbound)
-		return false
-	}
-
-	settings := map[string][]model.Client{}
-	json.Unmarshal([]byte(inbound.Settings), &settings)
-	clients := settings["clients"]
-	shouldCleanLog := false
-	j.disAllowedIps = []string{}
-
-	logIpFile, err := os.OpenFile(xray.GetIPLimitLogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	if err != nil {
-		logger.Errorf("failed to open IP limit log file: %s", err)
-		return false
-	}
-	defer logIpFile.Close()
-	log.SetOutput(logIpFile)
-	log.SetFlags(log.LstdFlags)
-
-	for _, client := range clients {
-		if client.Email == clientEmail {
-			limitIp := client.LimitIP
-
-			if limitIp > 0 && inbound.Enable {
-				shouldCleanLog = true
-
-				if limitIp < len(ips) {
-					j.disAllowedIps = append(j.disAllowedIps, ips[limitIp:]...)
-					for i := limitIp; i < len(ips); i++ {
-						log.Printf("[LIMIT_IP] Email = %s || SRC = %s", clientEmail, ips[i])
-					}
-				}
-			}
-		}
-	}
-
-	sort.Strings(j.disAllowedIps)
-
-	if len(j.disAllowedIps) > 0 {
-		logger.Debug("disAllowedIps:", j.disAllowedIps)
-	}
-
-	db := database.GetDB()
-	err = db.Save(inboundClientIps).Error
-	if err != nil {
-		logger.Error("failed to save inboundClientIps:", err)
-		return false
-	}
-
-	return shouldCleanLog
-}
-
-func (j *CheckClientIpJob) getInboundByEmail(clientEmail string) (*model.Inbound, error) {
-	db := database.GetDB()
-	inbound := &model.Inbound{}
-
-	err := db.Model(&model.Inbound{}).Where("settings LIKE ?", "%"+clientEmail+"%").First(inbound).Error
-	if err != nil {
-		return nil, err
-	}
-
-	return inbound, nil
 }

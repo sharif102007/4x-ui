@@ -894,5 +894,8 @@ func msToChageDate(ms int64) string {
 	if ms <= 0 {
 		return ""
 	}
-	return time.UnixMilli(ms).UTC().Format("2006-01-02")
+	// chage has day precision. Round legacy partial UTC days up so it never
+	// rejects a login before the millisecond expiry enforced by the poller.
+	const day = 86400000
+	return time.UnixMilli(((ms-1)/day + 1) * day).UTC().Format("2006-01-02")
 }

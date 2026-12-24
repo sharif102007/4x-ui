@@ -489,6 +489,9 @@ func (s *SshManagerService) GetUsers() ([]model.SshUser, error) {
 }
 
 func (s *SshManagerService) AddUser(u *model.SshUser) error {
+	sshPollMu.Lock()
+	defer sshPollMu.Unlock()
+	defer func() { uidCache = nil }()
 	if err := validateUserLimits(u); err != nil {
 		return err
 	}
@@ -554,6 +557,9 @@ func (s *SshManagerService) AddUser(u *model.SshUser) error {
 }
 
 func (s *SshManagerService) UpdateUser(u *model.SshUser) error {
+	sshPollMu.Lock()
+	defer sshPollMu.Unlock()
+	defer func() { uidCache = nil }()
 	if err := validateUserLimits(u); err != nil {
 		return err
 	}
@@ -645,6 +651,9 @@ func (s *SshManagerService) UpdateUser(u *model.SshUser) error {
 
 	cur.PasswordEnc = newPasswordEnc
 	cur.Enable = u.Enable
+	if u.Enable {
+		cur.QuotaBlocked = false
+	}
 	cur.ExpiryTime = u.ExpiryTime
 	cur.Note = u.Note
 	cur.TrafficLimit = u.TrafficLimit
@@ -662,6 +671,11 @@ func (s *SshManagerService) UpdateUser(u *model.SshUser) error {
 }
 
 func (s *SshManagerService) SetUserEnable(id int, enable bool) error {
+	sshPollMu.Lock()
+	defer sshPollMu.Unlock()
+	return s.setUserState(id, enable, false)
+}
+func (s *SshManagerService) setUserState(id int, enable, quota bool) error {
 	cur := &model.SshUser{}
 	if err := database.GetDB().First(cur, id).Error; err != nil {
 		return errors.New("user not found")
@@ -700,7 +714,7 @@ func (s *SshManagerService) SetUserEnable(id int, enable bool) error {
 			return err
 		}
 	}
-	if err := database.GetDB().Model(&model.SshUser{}).Where("id = ?", id).Update("enable", enable).Error; err != nil {
+	if err := database.GetDB().Model(&model.SshUser{}).Where("id = ?", id).Updates(map[string]any{"enable": enable, "quota_blocked": quota}).Error; err != nil {
 		// Best-effort restore of the previous host state if the DB write failed.
 		if cur.Enable {
 			_ = sshSys.unlockUser(cur.Username, msToChageDate(cur.ExpiryTime))
@@ -714,6 +728,9 @@ func (s *SshManagerService) SetUserEnable(id int, enable bool) error {
 }
 
 func (s *SshManagerService) DelUser(id int) error {
+	sshPollMu.Lock()
+	defer sshPollMu.Unlock()
+	defer func() { uidCache = nil }()
 	cur := &model.SshUser{}
 	if err := database.GetDB().First(cur, id).Error; err != nil {
 		return errors.New("user not found")
@@ -765,6 +782,9 @@ func restoredSSHUserDisabled(u *model.SshUser, now time.Time) bool {
 // xui-ssh-users but absent from the restored DB are removed. Unmanaged/system
 // accounts are never adopted or deleted.
 func (s *SshManagerService) ReconcileUsers(cleanOrphans bool) error {
+	sshPollMu.Lock()
+	defer sshPollMu.Unlock()
+	defer func() { uidCache = nil }()
 	if err := sshSys.ensureGroup(); err != nil {
 		return fmt.Errorf("ensure managed SSH group: %w", err)
 	}
@@ -864,7 +884,7 @@ func (s *SshManagerService) ReconcileUsers(cleanOrphans bool) error {
 			if u.Enable {
 				// Expired/quota-exhausted users must not appear enabled after a
 				// restore when the host correctly refuses their login.
-				if err := database.GetDB().Model(&model.SshUser{}).Where("id = ?", u.Id).Update("enable", false).Error; err != nil {
+				if err := database.GetDB().Model(&model.SshUser{}).Where("id = ?", u.Id).Updates(map[string]any{"enable": false, "quota_blocked": u.TrafficLimit > 0 && u.TrafficUsed >= u.TrafficLimit}).Error; err != nil {
 					return fmt.Errorf("persist disabled state for SSH user %q: %w", u.Username, err)
 				}
 				u.Enable = false
@@ -893,12 +913,11 @@ func (s *SshManagerService) RestoreAfterDBImport() error {
 	}
 	// Rebuild UID/nft/shaper state immediately. The normal 15-second runtime
 	// loop continues from this fresh baseline after the import succeeds.
-	sshPolicyMu.Lock()
+	sshPollMu.Lock()
 	sshPolicySignature = ""
-	sshPolicyMu.Unlock()
-	sshCounterMu.Lock()
+
 	sshLastBytes = map[int]int64{}
-	sshCounterMu.Unlock()
+	sshPollMu.Unlock()
 	s.reconcileUserLimits()
 	return nil
 }

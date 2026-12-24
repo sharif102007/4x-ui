@@ -21,10 +21,10 @@ import (
 )
 
 type SubService struct {
-	address        string
-	showInfo       bool
-	remarkModel    string
-	datepicker     string
+	address     string
+	showInfo    bool
+	remarkModel string
+
 	inboundService service.InboundService
 	settingService service.SettingService
 }
@@ -36,7 +36,7 @@ func NewSubService(showInfo bool, remarkModel string) *SubService {
 	}
 }
 
-func (s *SubService) GetSubs(subId string, host string) ([]string, int64, xray.ClientTraffic, error) {
+func (s SubService) GetSubs(subId string, host string) ([]string, int64, xray.ClientTraffic, error) {
 	s.address = host
 	var result []string
 	var traffic xray.ClientTraffic
@@ -50,11 +50,6 @@ func (s *SubService) GetSubs(subId string, host string) ([]string, int64, xray.C
 	}
 	if len(inbounds) == 0 {
 		return nil, 0, traffic, common.NewError("No inbounds found with ", subId)
-	}
-
-	s.datepicker, err = s.settingService.GetDatepicker()
-	if err != nil {
-		s.datepicker = "gregorian"
 	}
 
 	for _, inbound := range inbounds {
@@ -79,14 +74,13 @@ func (s *SubService) GetSubs(subId string, host string) ([]string, int64, xray.C
 			if client.SubID != subId {
 				continue
 			}
-			if client.Enable {
-				hasEnabledClient = true
-			}
-			link := s.getLink(inbound, client.Email)
-			if link != "" {
-				result = append(result, link)
-			}
 			ct := s.getClientTraffics(inbound.ClientStats, client.Email)
+			if available(client, ct) {
+				hasEnabledClient = true
+				if link := s.getLink(inbound, client.Email); link != "" {
+					result = append(result, link)
+				}
+			}
 			clientTraffics = append(clientTraffics, ct)
 			if ct.LastOnline > lastOnline {
 				lastOnline = ct.LastOnline
@@ -94,32 +88,58 @@ func (s *SubService) GetSubs(subId string, host string) ([]string, int64, xray.C
 		}
 	}
 
-	for index, clientTraffic := range clientTraffics {
-		if index == 0 {
-			traffic.Up = clientTraffic.Up
-			traffic.Down = clientTraffic.Down
-			traffic.Total = clientTraffic.Total
-			if clientTraffic.ExpiryTime > 0 {
-				traffic.ExpiryTime = clientTraffic.ExpiryTime
-			}
-			continue
-		}
-
-		traffic.Up += clientTraffic.Up
-		traffic.Down += clientTraffic.Down
-		if traffic.Total == 0 || clientTraffic.Total == 0 {
-			traffic.Total = 0
-		} else {
-			traffic.Total += clientTraffic.Total
-		}
-		if clientTraffic.ExpiryTime != traffic.ExpiryTime {
-			traffic.ExpiryTime = 0
-		}
+	if len(clientTraffics) == 0 {
+		return nil, 0, traffic, common.NewError("no matching clients")
 	}
+	shared, err := s.settingService.GetSubSyncEnable()
+	if err != nil {
+		return nil, 0, traffic, err
+	}
+	traffic = subscriptionTraffic(clientTraffics, shared)
 	traffic.Enable = hasEnabledClient
 	return result, lastOnline, traffic, nil
 }
 
+func available(c model.Client, t xray.ClientTraffic) bool {
+	if !c.Enable {
+		return false
+	}
+	if t.Email == "" {
+		return (c.ExpiryTime <= 0 || c.ExpiryTime > time.Now().UnixMilli())
+	}
+	return t.Enable && (t.ExpiryTime <= 0 || t.ExpiryTime > time.Now().UnixMilli()) && (t.Total <= 0 || t.Up+t.Down < t.Total)
+}
+
+func subscriptionTraffic(rows []xray.ClientTraffic, shared bool) xray.ClientTraffic {
+	var out xray.ClientTraffic
+	for i, v := range rows {
+		if i == 0 {
+			out = v
+			if out.ExpiryTime < 0 {
+				out.ExpiryTime = 0
+			}
+			continue
+		}
+		if shared {
+			out.Up = max(out.Up, v.Up)
+			out.Down = max(out.Down, v.Down)
+		} else {
+			out.Up += v.Up
+			out.Down += v.Down
+		}
+		if out.Total == 0 || v.Total == 0 {
+			out.Total = 0
+		} else if shared {
+			out.Total = max(out.Total, v.Total)
+		} else {
+			out.Total += v.Total
+		}
+		if out.ExpiryTime != v.ExpiryTime {
+			out.ExpiryTime = 0
+		}
+	}
+	return out
+}
 func (s *SubService) getInboundsBySubId(subId string) ([]*model.Inbound, error) {
 	db := database.GetDB()
 	var inbounds []*model.Inbound
@@ -1151,9 +1171,9 @@ func (s *SubService) BuildPageData(subID, hostHeader string, traffic xray.Client
 	}
 
 	nowMs := time.Now().UnixMilli()
-	expiryOK := traffic.ExpiryTime == 0 || traffic.ExpiryTime >= nowMs
-	trafficOK := traffic.Total <= 0 || usedBytes <= traffic.Total
-	active := traffic.Enable && expiryOK && trafficOK
+	expiryOK := traffic.ExpiryTime == 0 || traffic.ExpiryTime > nowMs
+	trafficOK := traffic.Total <= 0 || usedBytes < traffic.Total
+	active := traffic.Enable && expiryOK && trafficOK && len(subs) > 0
 
 	return PageData{
 		Host:         hostHeader,

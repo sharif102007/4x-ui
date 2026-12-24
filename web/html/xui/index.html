@@ -145,7 +145,10 @@
               <a-col :sm="24" :lg="12">
                 <a-card hoverable>
                   <b>{{ i18n "usage"}}:</b>
-                  <a-tag color="green"> RAM: [[ sizeFormat(status.appStats.mem) ]] </a-tag>
+                  <a-tag color="green"> Panel RSS: [[ sizeFormat(status.appStats.mem) ]] </a-tag>
+                  <a-tag color="blue"> Xray RSS: [[ sizeFormat(status.appStats.xrayMem) ]] </a-tag>
+                  <a-tag> Heap: [[ sizeFormat(status.appStats.heap) ]] </a-tag>
+                  <a-tag> Goroutines: [[ status.appStats.goroutines ]] </a-tag>
                   <a-tag color="green"> Threads: [[ status.appStats.threads ]] </a-tag>
                 </a-card>
               </a-col>
@@ -386,7 +389,7 @@
             this.udpCount = 0;
             this.uptime = 0;
             this.appUptime = 0;
-            this.appStats = {threads: 0, mem: 0, uptime: 0};
+            this.appStats = {threads: 0, mem: 0, uptime: 0, heap: 0, goroutines: 0, xrayMem: 0};
             this.xray = { state: State.Stop, errorMsg: "", version: "", color: "" };
 
             if (data == null) {

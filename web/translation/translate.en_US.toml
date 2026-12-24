@@ -292,7 +292,7 @@
 "subEnable" = "Enable Subscription Service"
 "subEnableDesc" = "Enables the subscription service."
 "subSyncEnable" = "Enable Subscription Sync"
-"subSyncEnableDesc" = "Traffic from clients with the same subscription will be synchronized every 10 seconds."
+"subSyncEnableDesc" = "Clients with the same subscription ID share traffic usage. Resetting one resets the group. Usage updates every 10 seconds."
 "subListen" = "Listen IP"
 "subListenDesc" = "The IP address for the subscription service. (leave blank to listen on all IPs)"
 "subPort" = "Listen Port"

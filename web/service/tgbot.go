@@ -1067,7 +1067,7 @@ func (t *Tgbot) prepareServerUsageInfo() string {
 
 	// get latest status of server
 	t.lastStatus = t.serverService.GetStatus(t.lastStatus)
-	onlines := p.GetOnlineClients()
+	onlines := currentProcess().GetOnlineClients()
 
 	info += t.I18nBot("tgbot.messages.hostname", "Hostname=="+hostname)
 	info += t.I18nBot("tgbot.messages.version", "Version=="+config.GetVersion())
@@ -1284,8 +1284,8 @@ func (t *Tgbot) clientInfoMsg(
 	}
 
 	status := t.I18nBot("tgbot.offline")
-	if p.IsRunning() {
-		for _, online := range p.GetOnlineClients() {
+	if currentProcess().IsRunning() {
+		for _, online := range currentProcess().GetOnlineClients() {
 			if online == traffic.Email {
 				status = t.I18nBot("tgbot.online")
 				break
@@ -1703,11 +1703,11 @@ func int64Contains(slice []int64, item int64) bool {
 }
 
 func (t *Tgbot) onlineClients(chatId int64, messageID ...int) {
-	if !p.IsRunning() {
+	if !currentProcess().IsRunning() {
 		return
 	}
 
-	onlines := p.GetOnlineClients()
+	onlines := currentProcess().GetOnlineClients()
 	onlinesCount := len(onlines)
 	output := t.I18nBot("tgbot.messages.onlinesCount", "Count=="+fmt.Sprint(onlinesCount))
 	keyboard := tu.InlineKeyboard(tu.InlineKeyboardRow(
@@ -1740,14 +1740,9 @@ func (t *Tgbot) sendBackup(chatId int64) {
 	output := t.I18nBot("tgbot.messages.backupTime", "Time=="+time.Now().Format("2006-01-02 15:04:05"))
 	t.SendMsgToTgbot(chatId, output)
 
-	// Update by manually trigger a checkpoint operation
-	err := database.Checkpoint()
-	if err != nil {
-		logger.Error("Error in trigger a checkpoint operation: ", err)
-	}
-
-	file, err := os.Open(config.GetDBPath())
+	file, cleanup, err := database.Snapshot()
 	if err == nil {
+		defer cleanup()
 		document := tu.Document(
 			tu.ID(chatId),
 			tu.File(file),
@@ -1762,6 +1757,7 @@ func (t *Tgbot) sendBackup(chatId int64) {
 
 	file, err = os.Open(xray.GetConfigPath())
 	if err == nil {
+		defer file.Close()
 		document := tu.Document(
 			tu.ID(chatId),
 			tu.File(file),

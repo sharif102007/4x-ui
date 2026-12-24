@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/sharif102007/4x-ui/v2/config"
 	"github.com/sharif102007/4x-ui/v2/logger"
@@ -56,6 +57,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
+	engine.Use(middleware.DuringRestore)
 
 	// v2.9.4 serves a browser-friendly subscription page while keeping the
 	// same endpoint machine-readable for subscription clients. Parse the
@@ -214,7 +216,9 @@ func (s *Server) Stop() error {
 	var err1 error
 	var err2 error
 	if s.httpServer != nil {
-		err1 = s.httpServer.Shutdown(s.ctx)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err1 = s.httpServer.Shutdown(ctx)
 	}
 	if s.listener != nil {
 		err2 = s.listener.Close()

@@ -62,6 +62,7 @@ type SshUser struct {
 	ExpiryTime    int64  `json:"expiryTime" form:"expiryTime"` // unix ms, 0 = never
 	Note          string `json:"note" form:"note"`
 	TrafficLimit  int64  `json:"trafficLimit" form:"trafficLimit"` // bytes, 0 = unlimited
+	QuotaBlocked  bool   `json:"-" gorm:"default:false"`
 	TrafficUsed   int64  `json:"trafficUsed" form:"trafficUsed"`
 	ResetFlow     string `json:"resetFlow" form:"resetFlow"` // never, daily, weekly, monthly
 	LastResetTime int64  `json:"lastResetTime" form:"lastResetTime"`

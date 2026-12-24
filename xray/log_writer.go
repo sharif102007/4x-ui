@@ -3,6 +3,7 @@ package xray
 import (
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/sharif102007/4x-ui/v2/logger"
 )
@@ -11,12 +12,18 @@ func NewLogWriter() *LogWriter {
 	return &LogWriter{}
 }
 
+var crashRegex = regexp.MustCompile(`(?i)(panic|exception|stack trace|fatal error)`)
+var regex = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[([^\]]+)\] (.+)$`)
+
 type LogWriter struct {
+	mu       sync.Mutex
 	lastLine string
 }
 
+func (lw *LogWriter) last() string { lw.mu.Lock(); defer lw.mu.Unlock(); return lw.lastLine }
 func (lw *LogWriter) Write(m []byte) (n int, err error) {
-	crashRegex := regexp.MustCompile(`(?i)(panic|exception|stack trace|fatal error)`)
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
 
 	// Convert the data to a string
 	message := strings.TrimSpace(string(m))
@@ -32,7 +39,6 @@ func (lw *LogWriter) Write(m []byte) (n int, err error) {
 		return len(m), nil
 	}
 
-	regex := regexp.MustCompile(`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[([^\]]+)\] (.+)$`)
 	messages := strings.Split(message, "\n")
 
 	for _, msg := range messages {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	stdatomic "sync/atomic"
 
 	"github.com/sharif102007/4x-ui/v2/logger"
 	"github.com/sharif102007/4x-ui/v2/xray"
@@ -12,55 +13,46 @@ import (
 )
 
 var (
-	p                 *xray.Process
+	activeProcess     stdatomic.Pointer[xray.Process]
+	manuallyStopped   atomic.Bool
+	dirtyRuntime      atomic.Bool
 	lock              sync.Mutex
 	isNeedXrayRestart atomic.Bool
-	result            string
 )
 
 type XrayService struct {
 	inboundService InboundService
 	settingService SettingService
-	xrayAPI        xray.XrayAPI
 }
 
-func (s *XrayService) IsXrayRunning() bool {
-	return p != nil && p.IsRunning()
-}
-
+func currentProcess() *xray.Process        { return activeProcess.Load() }
+func (s *XrayService) IsXrayRunning() bool { return currentProcess().IsRunning() }
+func (s *XrayService) IsStopped() bool     { return manuallyStopped.Load() }
 func (s *XrayService) GetXrayErr() error {
-	if p == nil {
-		return nil
+	if p := currentProcess(); p != nil {
+		return p.GetErr()
 	}
-	return p.GetErr()
+	return nil
 }
-
 func (s *XrayService) GetXrayResult() string {
-	if result != "" {
-		return result
+	if p := currentProcess(); p != nil && !p.IsRunning() {
+		return p.GetResult()
 	}
-	if s.IsXrayRunning() {
-		return ""
-	}
-	if p == nil {
-		return ""
-	}
-	result = p.GetResult()
-	return result
+	return ""
 }
-
 func (s *XrayService) GetXrayVersion() string {
-	if p == nil {
-		return "Unknown"
+	if p := currentProcess(); p != nil {
+		return p.GetVersion()
 	}
-	return p.GetVersion()
+	return "Unknown"
 }
 
 func RemoveIndex(s []interface{}, index int) []interface{} {
 	return append(s[:index], s[index+1:]...)
 }
 
-func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
+func (s *XrayService) GetXrayConfig() (*xray.Config, error) { return s.buildConfig(false) }
+func (s *XrayService) buildConfig(apply bool) (*xray.Config, error) {
 	templateConfig, err := s.settingService.GetXrayConfigTemplate()
 	if err != nil {
 		return nil, err
@@ -72,7 +64,11 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 		return nil, err
 	}
 
-	s.inboundService.AddTraffic(nil, nil)
+	if apply {
+		if err, _ := s.inboundService.AddTraffic(nil, nil); err != nil {
+			return nil, err
+		}
+	}
 
 	inbounds, err := s.inboundService.GetAllInbounds()
 	if err != nil {
@@ -160,6 +156,9 @@ func (s *XrayService) GetXrayConfig() (*xray.Config, error) {
 		inboundConfig := inbound.GenXrayInboundConfig()
 		xrayConfig.InboundConfigs = append(xrayConfig.InboundConfigs, *inboundConfig)
 	}
+	if !apply {
+		return xrayConfig, injectXrayBandwidthConfig(xrayConfig, bandwidthLimits)
+	}
 	if err := addXrayBandwidthConfig(xrayConfig, bandwidthLimits); err != nil {
 		recordXrayLimitStatus(0, err)
 		logger.Errorf("xray: per-client speed limits are NOT enforced: %v", err)
@@ -175,11 +174,13 @@ func (s *XrayService) GetXrayTraffic() ([]*xray.Traffic, []*xray.ClientTraffic, 
 		logger.Debug("Attempted to fetch Xray traffic, but Xray is not running:", err)
 		return nil, nil, err
 	}
-	apiPort := p.GetAPIPort()
-	s.xrayAPI.Init(apiPort)
-	defer s.xrayAPI.Close()
+	var api xray.XrayAPI
+	if err := api.Init(currentProcess().GetAPIPort()); err != nil {
+		return nil, nil, err
+	}
+	defer api.Close()
 
-	traffic, clientTraffic, err := s.xrayAPI.GetTraffic(true)
+	traffic, clientTraffic, err := api.GetTraffic(true)
 	if err != nil {
 		logger.Debug("Failed to fetch Xray traffic:", err)
 		return nil, nil, err
@@ -190,6 +191,9 @@ func (s *XrayService) GetXrayTraffic() ([]*xray.Traffic, []*xray.ClientTraffic, 
 func (s *XrayService) RestartXray(isForce bool) error {
 	lock.Lock()
 	defer lock.Unlock()
+	if !isForce && manuallyStopped.Load() {
+		return nil
+	}
 	logger.Debug("restart xray, force:", isForce)
 
 	// Restore public payload-gateway listeners before building the hidden Xray backends.
@@ -197,22 +201,26 @@ func (s *XrayService) RestartXray(isForce bool) error {
 		return err
 	}
 
-	xrayConfig, err := s.GetXrayConfig()
+	dirty := dirtyRuntime.Swap(false)
+	xrayConfig, err := s.buildConfig(true)
 	if err != nil {
 		return err
 	}
 
-	if s.IsXrayRunning() {
-		if !isForce && p.GetConfig().Equals(xrayConfig) {
+	p := currentProcess()
+	if p.IsRunning() {
+		if !isForce && !dirty && p.GetConfig().Equals(xrayConfig) {
 			logger.Debug("It does not need to restart xray")
 			return nil
 		}
-		p.Stop()
+		if err := p.Stop(); err != nil {
+			return err
+		}
 	}
-
+	manuallyStopped.Store(false)
 	p = xray.NewProcess(xrayConfig)
-	result = ""
 	err = p.Start()
+	activeProcess.Store(p)
 	if err != nil {
 		return err
 	}
@@ -223,13 +231,15 @@ func (s *XrayService) StopXray() error {
 	lock.Lock()
 	defer lock.Unlock()
 	logger.Debug("Attempting to stop Xray...")
-	if s.IsXrayRunning() {
+	manuallyStopped.Store(true)
+	if p := currentProcess(); p.IsRunning() {
 		return p.Stop()
 	}
-	return errors.New("xray is not running")
+	return nil
 }
 
 func (s *XrayService) SetToNeedRestart() {
+	dirtyRuntime.Store(true)
 	isNeedXrayRestart.Store(true)
 }
 

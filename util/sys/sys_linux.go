@@ -38,7 +38,7 @@ func getLinesNum(filename string) (int, error) {
 			return 0, err
 		}
 	}
-	return sum, nil
+	return max(0, sum-1), nil
 }
 
 func GetTCPCount() (int, error) {

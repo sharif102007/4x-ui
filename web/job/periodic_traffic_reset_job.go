@@ -37,17 +37,9 @@ func (j *PeriodicTrafficResetJob) Run() {
 	resetCount := 0
 
 	for _, inbound := range inbounds {
-		resetInboundErr := j.inboundService.ResetInboundTraffic(inbound.Id)
-		if resetInboundErr != nil {
-			logger.Warning("Failed to reset traffic for inbound", inbound.Id, ":", resetInboundErr)
-		}
-
-		resetClientErr := j.inboundService.ResetAllClientTraffics(inbound.Id)
-		if resetClientErr != nil {
-			logger.Warning("Failed to reset traffic for all users of inbound", inbound.Id, ":", resetClientErr)
-		}
-
-		if resetInboundErr == nil && resetClientErr == nil {
+		if err := j.inboundService.PeriodicReset(inbound.Id); err != nil {
+			logger.Warning("periodic reset failed for inbound ", inbound.Id, ": ", err)
+		} else {
 			resetCount++
 		}
 	}

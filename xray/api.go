@@ -64,6 +64,11 @@ func (x *XrayAPI) Close() {
 }
 
 func (x *XrayAPI) AddInbound(inbound []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if x.HandlerServiceClient == nil {
+		return fmt.Errorf("xray handler is unavailable")
+	}
 	client := *x.HandlerServiceClient
 
 	conf := new(conf.InboundDetourConfig)
@@ -79,38 +84,62 @@ func (x *XrayAPI) AddInbound(inbound []byte) error {
 	}
 	inboundConfig := command.AddInboundRequest{Inbound: config}
 
-	_, err = client.AddInbound(context.Background(), &inboundConfig)
+	_, err = client.AddInbound(ctx, &inboundConfig)
 
 	return err
 }
 
 func (x *XrayAPI) DelInbound(tag string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if x.HandlerServiceClient == nil {
+		return fmt.Errorf("xray handler is unavailable")
+	}
 	client := *x.HandlerServiceClient
-	_, err := client.RemoveInbound(context.Background(), &command.RemoveInboundRequest{
+	_, err := client.RemoveInbound(ctx, &command.RemoveInboundRequest{
 		Tag: tag,
 	})
 	return err
 }
 
 func (x *XrayAPI) AddUser(Protocol string, inboundTag string, user map[string]interface{}) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if x.HandlerServiceClient == nil {
+		return fmt.Errorf("xray handler is unavailable")
+	}
 	var account *serial.TypedMessage
+	email, _ := user["email"].(string)
+	id, _ := user["id"].(string)
+	pw, _ := user["password"].(string)
+	flow, _ := user["flow"].(string)
+	if email == "" || ((Protocol == "vmess" || Protocol == "vless") && id == "") || ((Protocol == "trojan" || Protocol == "shadowsocks") && pw == "") {
+		return fmt.Errorf("missing client fields")
+	}
 	switch Protocol {
 	case "vmess":
 		account = serial.ToTypedMessage(&vmess.Account{
-			Id: user["id"].(string),
+			Id: id,
 		})
 	case "vless":
 		account = serial.ToTypedMessage(&vless.Account{
-			Id:   user["id"].(string),
-			Flow: user["flow"].(string),
+			Id:   id,
+			Flow: flow,
 		})
 	case "trojan":
 		account = serial.ToTypedMessage(&trojan.Account{
-			Password: user["password"].(string),
+			Password: pw,
 		})
 	case "shadowsocks":
 		var ssCipherType shadowsocks.CipherType
-		switch user["cipher"].(string) {
+		cipher, _ := user["cipher"].(string)
+		if cipher == "" {
+			cipher, _ = user["method"].(string)
+		}
+		if cipher == "" {
+			return fmt.Errorf("missing shadowsocks method")
+		}
+		switch cipher {
 		case "aes-128-gcm":
 			ssCipherType = shadowsocks.CipherType_AES_128_GCM
 		case "aes-256-gcm":
@@ -125,13 +154,13 @@ func (x *XrayAPI) AddUser(Protocol string, inboundTag string, user map[string]in
 
 		if ssCipherType != shadowsocks.CipherType_NONE {
 			account = serial.ToTypedMessage(&shadowsocks.Account{
-				Password:   user["password"].(string),
+				Password:   pw,
 				CipherType: ssCipherType,
 			})
 		} else {
 			account = serial.ToTypedMessage(&shadowsocks_2022.ServerConfig{
-				Key:   user["password"].(string),
-				Email: user["email"].(string),
+				Key:   pw,
+				Email: email,
 			})
 		}
 	default:
@@ -140,11 +169,11 @@ func (x *XrayAPI) AddUser(Protocol string, inboundTag string, user map[string]in
 
 	client := *x.HandlerServiceClient
 
-	_, err := client.AlterInbound(context.Background(), &command.AlterInboundRequest{
+	_, err := client.AlterInbound(ctx, &command.AlterInboundRequest{
 		Tag: inboundTag,
 		Operation: serial.ToTypedMessage(&command.AddUserOperation{
 			User: &protocol.User{
-				Email:   user["email"].(string),
+				Email:   email,
 				Account: account,
 			},
 		}),
@@ -153,6 +182,9 @@ func (x *XrayAPI) AddUser(Protocol string, inboundTag string, user map[string]in
 }
 
 func (x *XrayAPI) RemoveUser(inboundTag, email string) error {
+	if x.HandlerServiceClient == nil {
+		return fmt.Errorf("xray handler is unavailable")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

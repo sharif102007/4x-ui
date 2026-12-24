@@ -204,11 +204,16 @@ func (a *InboundController) addGroupInboundClient(c *gin.Context) {
 		return
 	}
 
-	needRestart := true
-
+	needRestart := false
+	defer func() {
+		if needRestart {
+			a.xrayService.SetToNeedRestart()
+		}
+	}()
 	for _, data := range requestData {
 
-		needRestart, err = a.inboundService.AddInboundClient(&data)
+		restart, err := a.inboundService.AddInboundClient(&data)
+		needRestart = needRestart || restart
 		if err != nil {
 			jsonMsg(c, "Something went wrong!", err)
 			return
@@ -216,9 +221,6 @@ func (a *InboundController) addGroupInboundClient(c *gin.Context) {
 	}
 
 	jsonMsg(c, "Client(s) added", nil)
-	if err == nil && needRestart {
-		a.xrayService.SetToNeedRestart()
-	}
 
 }
 

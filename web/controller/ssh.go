@@ -141,6 +141,7 @@ func (a *SshController) checkPort(c *gin.Context) {
 }
 
 func (a *SshController) listUsers(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	list, err := a.sshService.GetUsers()
 	if err != nil {
 		jsonMsg(c, "Failed to load SSH users", err)

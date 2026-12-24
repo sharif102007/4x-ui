@@ -2,8 +2,10 @@ package controller
 
 import (
 	"fmt"
+	"github.com/sharif102007/4x-ui/v2/database"
 	"net/http"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/sharif102007/4x-ui/v2/web/global"
@@ -19,9 +21,12 @@ type ServerController struct {
 
 	serverService service.ServerService
 
+	mu                sync.Mutex
+	refreshing        bool
 	lastStatus        *service.Status
 	lastGetStatusTime time.Time
 
+	versionMu           sync.Mutex
 	lastVersions        []string
 	lastGetVersionsTime time.Time
 }
@@ -51,29 +56,34 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
 	g.POST("/getNewX25519Cert", a.getNewX25519Cert)
 }
 
-func (a *ServerController) refreshStatus() {
-	a.lastStatus = a.serverService.GetStatus(a.lastStatus)
-}
-
 func (a *ServerController) startTask() {
-	webServer := global.GetWebServer()
-	c := webServer.GetCron()
-	c.AddFunc("@every 2s", func() {
-		now := time.Now()
-		if now.Sub(a.lastGetStatusTime) > time.Minute*3 {
+	global.GetWebServer().GetCron().AddFunc("@every 2s", func() {
+		a.mu.Lock()
+		if a.refreshing || time.Since(a.lastGetStatusTime) > 3*time.Minute {
+			a.mu.Unlock()
 			return
 		}
-		a.refreshStatus()
+		a.refreshing = true
+		last := a.lastStatus
+		a.mu.Unlock()
+		status := a.serverService.GetStatus(last)
+		a.mu.Lock()
+		a.lastStatus = status
+		a.refreshing = false
+		a.mu.Unlock()
 	})
 }
-
 func (a *ServerController) status(c *gin.Context) {
+	a.mu.Lock()
 	a.lastGetStatusTime = time.Now()
-
-	jsonObj(c, a.lastStatus, nil)
+	status := a.lastStatus
+	a.mu.Unlock()
+	jsonObj(c, status, nil)
 }
 
 func (a *ServerController) getXrayVersion(c *gin.Context) {
+	a.versionMu.Lock()
+	defer a.versionMu.Unlock()
 	now := time.Now()
 	if now.Sub(a.lastGetVersionsTime) <= time.Minute {
 		jsonObj(c, a.lastVersions, nil)
@@ -99,7 +109,9 @@ func (a *ServerController) installXray(c *gin.Context) {
 }
 
 func (a *ServerController) stopXrayService(c *gin.Context) {
+	a.mu.Lock()
 	a.lastGetStatusTime = time.Now()
+	a.mu.Unlock()
 	err := a.serverService.StopXrayService()
 	if err != nil {
 		jsonMsg(c, "", err)
@@ -135,12 +147,13 @@ func (a *ServerController) getConfigJson(c *gin.Context) {
 }
 
 func (a *ServerController) getDb(c *gin.Context) {
-	db, err := a.serverService.GetDb()
+	file, cleanup, err := database.Snapshot()
 	if err != nil {
 		jsonMsg(c, "get Database", err)
 		return
 	}
 
+	defer cleanup()
 	filename := "x-ui.db"
 
 	if !isValidFilename(filename) {
@@ -153,7 +166,7 @@ func (a *ServerController) getDb(c *gin.Context) {
 	c.Header("Content-Disposition", "attachment; filename="+filename)
 
 	// Write the file contents to the response
-	c.Writer.Write(db)
+	http.ServeContent(c.Writer, c.Request, filename, time.Time{}, file)
 }
 
 func isValidFilename(filename string) bool {
@@ -169,11 +182,6 @@ func (a *ServerController) importDB(c *gin.Context) {
 		return
 	}
 	defer file.Close()
-	// Always restart Xray before return
-	defer a.serverService.RestartXrayService()
-	defer func() {
-		a.lastGetStatusTime = time.Now()
-	}()
 	// Import it
 	err = a.serverService.ImportDB(file)
 	if err != nil {

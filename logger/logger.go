@@ -3,19 +3,24 @@ package logger
 import (
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/op/go-logging"
 )
 
-var (
-	logger    *logging.Logger
-	logBuffer []struct {
-		time  string
-		level logging.Level
-		log   string
-	}
-)
+type entry struct {
+	time  string
+	level logging.Level
+	log   string
+}
+
+const logCapacity = 10240
+
+var logger *logging.Logger
+var logMu sync.RWMutex
+var logBuffer []entry
+var nextLog int
 
 func init() {
 	InitLogger(logging.INFO)
@@ -30,7 +35,6 @@ func InitLogger(level logging.Level) {
 
 	backend, err = logging.NewSyslogBackend("")
 	if err != nil {
-		println(err)
 		backend = logging.NewLogBackend(os.Stderr, "", 0)
 	}
 	if ppid > 0 && err != nil {
@@ -98,30 +102,26 @@ func Errorf(format string, args ...interface{}) {
 }
 
 func addToBuffer(level string, newLog string) {
-	t := time.Now()
-	if len(logBuffer) >= 10240 {
-		logBuffer = logBuffer[1:]
-	}
-
 	logLevel, _ := logging.LogLevel(level)
-	logBuffer = append(logBuffer, struct {
-		time  string
-		level logging.Level
-		log   string
-	}{
-		time:  t.Format("2006/01/02 15:04:05"),
-		level: logLevel,
-		log:   newLog,
-	})
+	v := entry{time.Now().Format("2006/01/02 15:04:05"), logLevel, newLog}
+	logMu.Lock()
+	defer logMu.Unlock()
+	if len(logBuffer) < logCapacity {
+		logBuffer = append(logBuffer, v)
+	} else {
+		logBuffer[nextLog] = v
+	}
+	nextLog = (nextLog + 1) % logCapacity
 }
-
 func GetLogs(c int, level string) []string {
 	var output []string
 	logLevel, _ := logging.LogLevel(level)
-
-	for i := len(logBuffer) - 1; i >= 0 && len(output) <= c; i-- {
-		if logBuffer[i].level <= logLevel {
-			output = append(output, fmt.Sprintf("%s %s - %s", logBuffer[i].time, logBuffer[i].level, logBuffer[i].log))
+	logMu.RLock()
+	defer logMu.RUnlock()
+	for i := 1; i <= len(logBuffer) && len(output) < c; i++ {
+		e := logBuffer[(nextLog+logCapacity-i)%logCapacity]
+		if e.level <= logLevel {
+			output = append(output, fmt.Sprintf("%s %s - %s", e.time, e.level, e.log))
 		}
 	}
 	return output

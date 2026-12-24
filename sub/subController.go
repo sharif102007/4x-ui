@@ -57,7 +57,7 @@ func (a *SUBController) subs(c *gin.Context) {
 	subID := c.Param("subid")
 	scheme, host, hostWithPort, hostHeader := a.subService.ResolveRequest(c)
 	subs, lastOnline, traffic, err := a.subService.GetSubs(subID, host)
-	if err != nil || len(subs) == 0 {
+	if err != nil {
 		c.String(400, "Error!")
 		return
 	}
@@ -94,6 +94,10 @@ func (a *SUBController) subs(c *gin.Context) {
 		return
 	}
 
+	if len(subs) == 0 {
+		c.String(400, "No active configurations")
+		return
+	}
 	var result strings.Builder
 	for _, sub := range subs {
 		result.WriteString(sub)

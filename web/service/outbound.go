@@ -40,7 +40,7 @@ func (s *OutboundService) addOutboundTraffic(tx *gorm.DB, traffics []*xray.Traff
 	var err error
 
 	for _, traffic := range traffics {
-		if traffic.IsOutbound {
+		if traffic.IsOutbound && (traffic.Up != 0 || traffic.Down != 0) {
 
 			var outbound model.OutboundTraffics
 

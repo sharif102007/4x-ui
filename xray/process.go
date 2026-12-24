@@ -2,13 +2,16 @@ package xray
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -64,39 +67,24 @@ func GetAccessLogPath() (string, error) {
 		return "", err
 	}
 
-	jsonConfig := map[string]interface{}{}
-	err = json.Unmarshal([]byte(config), &jsonConfig)
-	if err != nil {
-		logger.Warningf("Failed to parse JSON configuration: %s", err)
+	var cfg struct{ Log struct{ Access string } }
+	if err := json.Unmarshal(config, &cfg); err != nil {
 		return "", err
 	}
-
-	if jsonConfig["log"] != nil {
-		jsonLog := jsonConfig["log"].(map[string]interface{})
-		if jsonLog["access"] != nil {
-			accessLogPath := jsonLog["access"].(string)
-			return accessLogPath, nil
-		}
-	}
-	return "", err
+	return cfg.Log.Access, nil
 }
 
-func stopProcess(p *Process) {
-	p.Stop()
-}
-
-type Process struct {
-	*process
-}
+type Process struct{ *process }
 
 func NewProcess(xrayConfig *Config) *Process {
-	p := &Process{newProcess(xrayConfig)}
-	runtime.SetFinalizer(p, stopProcess)
-	return p
+	return &Process{newProcess(xrayConfig)}
 }
 
 type process struct {
-	cmd *exec.Cmd
+	cmd     *exec.Cmd
+	running atomic.Bool
+	done    chan struct{}
+	mu      sync.RWMutex
 
 	version string
 	apiPort int
@@ -111,32 +99,27 @@ type process struct {
 
 func newProcess(config *Config) *process {
 	return &process{
-		version:   "Unknown",
+		version: "Unknown", done: make(chan struct{}),
 		config:    config,
 		logWriter: NewLogWriter(),
 		startTime: time.Now(),
 	}
 }
 
-func (p *process) IsRunning() bool {
-	if p.cmd == nil || p.cmd.Process == nil {
-		return false
+func (p *Process) IsRunning() bool { return p != nil && p.running.Load() }
+func (p *Process) PID() int {
+	if !p.IsRunning() {
+		return 0
 	}
-	if p.cmd.ProcessState == nil {
-		return true
-	}
-	return false
+	return p.cmd.Process.Pid
 }
-
-func (p *process) GetErr() error {
-	return p.exitErr
-}
-
+func (p *process) GetErr() error { p.mu.RLock(); defer p.mu.RUnlock(); return p.exitErr }
 func (p *process) GetResult() string {
-	if len(p.logWriter.lastLine) == 0 && p.exitErr != nil {
-		return p.exitErr.Error()
+	line := p.logWriter.last()
+	if err := p.GetErr(); line == "" && err != nil {
+		return err.Error()
 	}
-	return p.logWriter.lastLine
+	return line
 }
 
 func (p *process) GetVersion() string {
@@ -144,6 +127,9 @@ func (p *process) GetVersion() string {
 }
 
 func (p *Process) GetAPIPort() int {
+	if p == nil {
+		return 0
+	}
 	return p.apiPort
 }
 
@@ -152,10 +138,20 @@ func (p *Process) GetConfig() *Config {
 }
 
 func (p *Process) GetOnlineClients() []string {
-	return p.onlineClients
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return append([]string(nil), p.onlineClients...)
 }
 
 func (p *Process) SetOnlineClients(users []string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.onlineClients = users
 }
 
@@ -173,7 +169,9 @@ func (p *process) refreshAPIPort() {
 }
 
 func (p *process) refreshVersion() {
-	cmd := exec.Command(GetBinaryPath(), "-version")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, GetBinaryPath(), "-version")
 	data, err := cmd.Output()
 	if err != nil {
 		p.version = "Unknown"
@@ -188,17 +186,17 @@ func (p *process) refreshVersion() {
 }
 
 func (p *process) Start() (err error) {
-	if p.IsRunning() {
+	if p.running.Load() {
 		return errors.New("xray is already running")
 	}
 
 	defer func() {
 		if err != nil {
-			logger.Error("Failure in running xray-core process: ", err)
+			p.mu.Lock()
 			p.exitErr = err
+			p.mu.Unlock()
 		}
 	}()
-
 	data, err := json.MarshalIndent(p.config, "", "  ")
 	if err != nil {
 		return common.NewErrorf("Failed to generate XRAY configuration files: %v", err)
@@ -210,7 +208,7 @@ func (p *process) Start() (err error) {
 	}
 
 	configPath := GetConfigPath()
-	err = os.WriteFile(configPath, data, fs.ModePerm)
+	err = os.WriteFile(configPath, data, 0600)
 	if err != nil {
 		return common.NewErrorf("Failed to write configuration file: %v", err)
 	}
@@ -221,25 +219,65 @@ func (p *process) Start() (err error) {
 	cmd.Stdout = p.logWriter
 	cmd.Stderr = p.logWriter
 
-	go func() {
-		err := cmd.Run()
-		if err != nil {
-			logger.Error("Failure in running xray-core:", err)
-			p.exitErr = err
-		}
-	}()
-
 	p.refreshVersion()
 	p.refreshAPIPort()
-
-	return nil
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	p.running.Store(true)
+	go func() {
+		waitErr := cmd.Wait()
+		p.mu.Lock()
+		p.exitErr = waitErr
+		p.mu.Unlock()
+		p.running.Store(false)
+		close(p.done)
+	}()
+	deadline := time.NewTimer(8 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case <-p.done:
+			return fmt.Errorf("xray exited during startup: %s", p.GetResult())
+		case <-deadline.C:
+			_ = p.Stop()
+			return errors.New("xray API readiness timed out")
+		case <-poll.C:
+			if p.apiPort <= 0 {
+				return nil
+			}
+			conn, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", p.apiPort), 200*time.Millisecond)
+			if dialErr == nil {
+				conn.Close()
+				return nil
+			}
+		}
+	}
 }
 
 func (p *process) Stop() error {
-	if !p.IsRunning() {
-		return errors.New("xray is not running")
+	if !p.running.Load() {
+		return nil
 	}
-	return p.cmd.Process.Signal(syscall.SIGTERM)
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	select {
+	case <-p.done:
+		return nil
+	case <-time.After(4 * time.Second):
+	}
+	if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	select {
+	case <-p.done:
+		return nil
+	case <-time.After(time.Second):
+		return errors.New("xray stop timeout")
+	}
 }
 
 func writeCrachReport(m []byte) error {

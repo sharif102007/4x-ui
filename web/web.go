@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sharif102007/4x-ui/v2/config"
+	"github.com/sharif102007/4x-ui/v2/database"
 	"github.com/sharif102007/4x-ui/v2/logger"
 	"github.com/sharif102007/4x-ui/v2/util/common"
 	"github.com/sharif102007/4x-ui/v2/web/controller"
@@ -226,6 +227,13 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 
 	// Apply the redirect middleware (`/xui` to `/panel`)
 	engine.Use(middleware.RedirectMiddleware(basePath))
+	engine.Use(func(c *gin.Context) {
+		if c.FullPath() == basePath+"server/importDB" {
+			c.Next()
+			return
+		}
+		middleware.DuringRestore(c)
+	})
 
 	g := engine.Group(basePath)
 
@@ -242,15 +250,22 @@ func (s *Server) startTask() {
 	if err != nil {
 		logger.Warning("start xray failed:", err)
 	}
-	go s.sshService.InitRuntime()
+	go func() {
+		database.RestoreGate.RLock()
+		defer database.RestoreGate.RUnlock()
+		if s.ctx.Err() == nil {
+			s.sshService.InitRuntime()
+		}
+	}()
 	// Check whether xray is running every second
 	s.cron.AddJob("@every 1s", job.NewCheckXrayRunningJob())
 
 	// Check if xray needs to be restarted every 30 seconds
 	s.cron.AddFunc("@every 30s", func() {
-		if s.xrayService.IsNeedRestartAndSetFalse() {
+		if !s.xrayService.IsStopped() && s.xrayService.IsNeedRestartAndSetFalse() {
 			err := s.xrayService.RestartXray(false)
 			if err != nil {
+				s.xrayService.SetToNeedRestart()
 				logger.Error("restart xray failed:", err)
 			}
 		}
@@ -261,13 +276,6 @@ func (s *Server) startTask() {
 		// Statistics every 10 seconds, start the delay for 5 seconds for the first time, and staggered with the time to restart xray
 		s.cron.AddJob("@every 10s", job.NewXrayTrafficJob())
 	}()
-
-	isSubEnable, err1 := s.settingService.GetSubEnable()
-	isSubSyncEnable, err2 := s.settingService.GetSubSyncEnable()
-	if err1 == nil && err2 == nil && isSubEnable && isSubSyncEnable {
-		// Sync the client traffic with the same SubId every 10 seconds
-		s.cron.AddJob("@every 10s", job.NewClientTrafficSyncJob())
-	}
 
 	// check client ips from log file every 10 sec
 	s.cron.AddJob("@every 10s", job.NewCheckClientIpJob())
@@ -322,7 +330,13 @@ func (s *Server) Start() (err error) {
 	if err != nil {
 		return err
 	}
-	s.cron = cron.New(cron.WithLocation(loc), cron.WithSeconds())
+	s.cron = cron.New(cron.WithLocation(loc), cron.WithSeconds(), cron.WithChain(func(j cron.Job) cron.Job {
+		return cron.FuncJob(func() {
+			database.RestoreGate.RLock()
+			defer database.RestoreGate.RUnlock()
+			j.Run()
+		})
+	}, cron.SkipIfStillRunning(cron.DefaultLogger), cron.Recover(cron.DefaultLogger)))
 	s.cron.Start()
 
 	engine, err := s.initRouter()
@@ -390,18 +404,24 @@ func (s *Server) Start() (err error) {
 
 func (s *Server) Stop() error {
 	s.cancel()
+	if s.cron != nil {
+		done := s.cron.Stop()
+		select {
+		case <-done.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
 	s.sshService.StopRuntime()
 	s.xrayService.StopXray()
-	if s.cron != nil {
-		s.cron.Stop()
-	}
 	if s.tgbotService.IsRunning() {
 		s.tgbotService.Stop()
 	}
 	var err1 error
 	var err2 error
 	if s.httpServer != nil {
-		err1 = s.httpServer.Shutdown(s.ctx)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err1 = s.httpServer.Shutdown(ctx)
 	}
 	if s.listener != nil {
 		err2 = s.listener.Close()

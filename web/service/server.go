@@ -3,6 +3,7 @@ package service
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,9 +12,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sharif102007/4x-ui/v2/config"
@@ -79,9 +82,12 @@ type Status struct {
 		IPv6 string `json:"ipv6"`
 	} `json:"publicIP"`
 	AppStats struct {
-		Threads uint32 `json:"threads"`
-		Mem     uint64 `json:"mem"`
-		Uptime  uint64 `json:"uptime"`
+		XrayMem    uint64 `json:"xrayMem"`
+		Heap       uint64 `json:"heap"`
+		Goroutines int    `json:"goroutines"`
+		Threads    uint32 `json:"threads"`
+		Mem        uint64 `json:"mem"`
+		Uptime     uint64 `json:"uptime"`
 	} `json:"appStats"`
 }
 
@@ -94,19 +100,57 @@ type ServerService struct {
 	inboundService InboundService
 }
 
+var publicIPCache struct {
+	sync.Mutex
+	v4, v6 string
+	next   time.Time
+}
+
+func cachedPublicIPs() (string, string) {
+	c := &publicIPCache
+	c.Lock()
+	defer c.Unlock()
+	if time.Now().After(c.next) {
+		c.next = time.Now().Add(30 * time.Minute)
+		go func() {
+			a, b := getPublicIP("https://api.ipify.org"), getPublicIP("https://api6.ipify.org")
+			c.Lock()
+			defer c.Unlock()
+			if a != "N/A" {
+				c.v4 = a
+			}
+			if b != "N/A" {
+				c.v6 = b
+			}
+			if a == "N/A" && b == "N/A" {
+				c.next = time.Now().Add(time.Minute)
+			}
+		}()
+	}
+	return c.v4, c.v6
+}
 func getPublicIP(url string) string {
-	resp, err := http.Get(url)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return "N/A"
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "N/A"
 	}
 	defer resp.Body.Close()
 
-	ip, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		return "N/A"
+	}
+	ip, err := io.ReadAll(io.LimitReader(resp.Body, 64))
 	if err != nil {
 		return "N/A"
 	}
 
-	ipString := string(ip)
+	ipString := strings.TrimSpace(string(ip))
 	if ipString == "" {
 		return "N/A"
 	}
@@ -114,6 +158,26 @@ func getPublicIP(url string) string {
 	return ipString
 }
 
+func procUsage(pid int) (uint64, uint32) {
+	if pid <= 0 {
+		return 0, 0
+	}
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, 0
+	}
+	var rss uint64
+	var threads uint32
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "VmRSS:") {
+			fmt.Sscanf(line, "VmRSS: %d", &rss)
+		}
+		if strings.HasPrefix(line, "Threads:") {
+			fmt.Sscanf(line, "Threads: %d", &threads)
+		}
+	}
+	return rss * 1024, threads
+}
 func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	now := time.Now()
 	status := &Status{
@@ -133,12 +197,6 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	}
 
 	status.LogicalPro = runtime.NumCPU()
-	if p != nil && p.IsRunning() {
-		status.AppStats.Uptime = p.GetUptime()
-	} else {
-		status.AppStats.Uptime = 0
-	}
-
 	cpuInfos, err := cpu.Info()
 	if err != nil {
 		logger.Warning("get cpu info failed:", err)
@@ -195,7 +253,7 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 		status.NetTraffic.Sent = ioStat.BytesSent
 		status.NetTraffic.Recv = ioStat.BytesRecv
 
-		if lastStatus != nil {
+		if lastStatus != nil && now.After(lastStatus.T) && ioStat.BytesSent >= lastStatus.NetTraffic.Sent && ioStat.BytesRecv >= lastStatus.NetTraffic.Recv {
 			duration := now.Sub(lastStatus.T)
 			seconds := float64(duration) / float64(time.Second)
 			up := uint64(float64(status.NetTraffic.Sent-lastStatus.NetTraffic.Sent) / seconds)
@@ -217,9 +275,7 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 		logger.Warning("get udp connections failed:", err)
 	}
 
-	status.PublicIP.IPv4 = getPublicIP("https://api.ipify.org")
-	status.PublicIP.IPv6 = getPublicIP("https://api6.ipify.org")
-
+	status.PublicIP.IPv4, status.PublicIP.IPv6 = cachedPublicIPs()
 	if s.xrayService.IsXrayRunning() {
 		status.Xray.State = Running
 		status.Xray.ErrorMsg = ""
@@ -236,8 +292,13 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	var rtm runtime.MemStats
 	runtime.ReadMemStats(&rtm)
 
-	status.AppStats.Mem = rtm.Sys
-	status.AppStats.Threads = uint32(runtime.NumGoroutine())
+	status.AppStats.Heap = rtm.HeapAlloc
+	status.AppStats.Goroutines = runtime.NumGoroutine()
+	status.AppStats.Mem, status.AppStats.Threads = procUsage(os.Getpid())
+	p := currentProcess()
+	if p != nil {
+		status.AppStats.XrayMem, _ = procUsage(p.PID())
+	}
 	if p != nil && p.IsRunning() {
 		status.AppStats.Uptime = p.GetUptime()
 	} else {
@@ -303,16 +364,8 @@ func (s *ServerService) StopXrayService() (string error) {
 	return nil
 }
 
-func (s *ServerService) RestartXrayService() (string error) {
-	s.xrayService.StopXray()
-	defer func() {
-		err := s.xrayService.RestartXray(true)
-		if err != nil {
-			logger.Error("start xray failed:", err)
-		}
-	}()
-
-	return nil
+func (s *ServerService) RestartXrayService() error {
+	return s.xrayService.RestartXray(true)
 }
 
 func (s *ServerService) downloadXRay(version string) (string, error) {
@@ -460,29 +513,9 @@ func (s *ServerService) GetConfigJson() (interface{}, error) {
 	return jsonData, nil
 }
 
-func (s *ServerService) GetDb() ([]byte, error) {
-	// Update by manually trigger a checkpoint operation
-	err := database.Checkpoint()
-	if err != nil {
-		return nil, err
-	}
-	// Open the file for reading
-	file, err := os.Open(config.GetDBPath())
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	// Read the file contents
-	fileContents, err := io.ReadAll(file)
-	if err != nil {
-		return nil, err
-	}
-
-	return fileContents, nil
-}
-
 func (s *ServerService) ImportDB(file multipart.File) error {
+	database.RestoreGate.Lock()
+	defer database.RestoreGate.Unlock()
 	// Validate the upload before stopping any runtime service.
 	isValidDb, err := database.IsSQLiteDB(file)
 	if err != nil {
@@ -504,7 +537,8 @@ func (s *ServerService) ImportDB(file multipart.File) error {
 	}
 
 	_ = os.Remove(tempPath)
-	tempFile, err := os.Create(tempPath)
+	removeSQLiteSidecars(tempPath)
+	tempFile, err := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return common.NewErrorf("Error creating temporary db file: %v", err)
 	}
@@ -524,6 +558,7 @@ func (s *ServerService) ImportDB(file multipart.File) error {
 		return common.NewErrorf("Error closing temporary db file: %v", err)
 	}
 	tempFile = nil
+	defer removeSQLiteSidecars(tempPath)
 	if err = database.ValidateSQLiteDB(tempPath); err != nil {
 		return common.NewErrorf("Invalid or corrupt db file: %v", err)
 	}
@@ -539,7 +574,10 @@ func (s *ServerService) ImportDB(file multipart.File) error {
 		sshService.StopRuntime()
 	}
 	if errStop := s.StopXrayService(); errStop != nil {
-		logger.Warningf("Failed to stop Xray before DB import: %v", errStop)
+		if sshRuntimeStopped {
+			sshService.InitRuntime()
+		}
+		return fmt.Errorf("stop xray before restore: %w", errStop)
 	}
 	if err = database.CloseDB(); err != nil {
 		if sshRuntimeStopped {
