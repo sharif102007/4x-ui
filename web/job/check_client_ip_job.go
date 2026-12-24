@@ -31,47 +31,40 @@ func (j *CheckClientIpJob) Run() {
 		j.lastClear = time.Now().Unix()
 	}
 
-	shouldClearAccessLog := false
+	rotate := time.Now().Unix()-j.lastClear >= 3600
 	limits, err := service.ClientIPLimits()
 	if err != nil {
 		logger.Warning("client IP index: ", err)
 		return
 	}
 	j.limits = limits
-	iplimitActive := len(limits) > 0
-	if iplimitActive && time.Now().After(j.nextCheck) {
+	active := len(limits) > 0
+	if active && time.Now().After(j.nextCheck) {
 		j.installed = j.checkFail2BanInstalled()
 		j.nextCheck = time.Now().Add(time.Minute)
 	}
-	f2bInstalled := j.installed
-	isAccessLogAvailable := j.checkAccessLogAvailable(iplimitActive)
-
-	if iplimitActive {
-		if f2bInstalled && isAccessLogAvailable {
-			shouldClearAccessLog = j.processLogFile()
-		} else {
-			if !f2bInstalled {
-				logger.Warning("[LimitIP] Fail2Ban is not installed, Please install Fail2Ban from the x-ui bash menu.")
-			}
-		}
+	if !(active && j.installed) && !rotate {
+		return
 	}
-
-	if shouldClearAccessLog || (isAccessLogAvailable && time.Now().Unix()-j.lastClear > 3600) {
-		j.clearAccessLog()
+	accessLogPath, err := xray.GetAccessLogPath()
+	if err != nil || accessLogPath == "" || accessLogPath == "none" {
+		if rotate {
+			j.lastClear = time.Now().Unix()
+		}
+		return
+	}
+	if (active && j.installed && j.processLogFile(accessLogPath)) || rotate {
+		j.clearAccessLog(accessLogPath)
 	}
 }
 
-func (j *CheckClientIpJob) clearAccessLog() {
+func (j *CheckClientIpJob) clearAccessLog(accessLogPath string) {
 	logAccessP, err := os.OpenFile(xray.GetAccessPersistentLogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		j.checkError(err)
 		return
 	}
 	defer logAccessP.Close()
-	accessLogPath, err := xray.GetAccessLogPath()
-	if err != nil {
-		return
-	}
 	file, err := os.Open(accessLogPath)
 	if err != nil {
 		return
@@ -88,12 +81,10 @@ func (j *CheckClientIpJob) clearAccessLog() {
 	j.lastClear = time.Now().Unix()
 }
 
-func (j *CheckClientIpJob) processLogFile() bool {
+var ipRegex = regexp.MustCompile(`from (?:tcp:|udp:)?\[?([0-9a-fA-F\.:]+)\]?:\d+ accepted`)
+var emailRegex = regexp.MustCompile(`email: (.+)$`)
 
-	ipRegex := regexp.MustCompile(`from (?:tcp:|udp:)?\[?([0-9a-fA-F\.:]+)\]?:\d+ accepted`)
-	emailRegex := regexp.MustCompile(`email: (.+)$`)
-
-	accessLogPath, _ := xray.GetAccessLogPath()
+func (j *CheckClientIpJob) processLogFile(accessLogPath string) bool {
 	file, err := os.Open(accessLogPath)
 	if err != nil {
 		return false
@@ -122,6 +113,9 @@ func (j *CheckClientIpJob) processLogFile() bool {
 			continue
 		}
 		email := emailMatches[1]
+		if j.limits[email] <= 0 {
+			continue
+		}
 
 		if _, exists := inboundClientIps[email]; !exists {
 			inboundClientIps[email] = make(map[string]struct{})
@@ -180,26 +174,8 @@ func (j *CheckClientIpJob) processLogFile() bool {
 }
 
 func (j *CheckClientIpJob) checkFail2BanInstalled() bool {
-	cmd := "fail2ban-client"
-	args := []string{"-h"}
-	err := exec.Command(cmd, args...).Run()
+	_, err := exec.LookPath("fail2ban-client")
 	return err == nil
-}
-
-func (j *CheckClientIpJob) checkAccessLogAvailable(iplimitActive bool) bool {
-	accessLogPath, err := xray.GetAccessLogPath()
-	if err != nil {
-		return false
-	}
-
-	if accessLogPath == "none" || accessLogPath == "" {
-		if iplimitActive {
-			logger.Warning("[LimitIP] Access log path is not set, Please configure the access log path in Xray configs.")
-		}
-		return false
-	}
-
-	return true
 }
 
 func (j *CheckClientIpJob) checkError(e error) {

@@ -18,6 +18,7 @@ import (
 	"github.com/sharif102007/4x-ui/v2/util/reflect_util"
 	"github.com/sharif102007/4x-ui/v2/web/entity"
 	"github.com/sharif102007/4x-ui/v2/xray"
+	"gorm.io/gorm"
 )
 
 //go:embed config.json
@@ -322,6 +323,25 @@ func (s *SettingService) GetPort() (int, error) {
 
 func (s *SettingService) SetPort(port int) error {
 	return s.setInt("webPort", port)
+}
+
+// SetCertificatePair commits both settings together so a failed save cannot
+// leave a certificate paired with a key from an earlier update.
+func (s *SettingService) SetCertificatePair(cert, key string) error {
+	return database.GetDB().Transaction(func(tx *gorm.DB) error {
+		for _, row := range []model.Setting{{Key: "webCertFile", Value: cert}, {Key: "webKeyFile", Value: key}} {
+			result := tx.Model(&model.Setting{}).Where("key = ?", row.Key).Update("value", row.Value)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				if err := tx.Create(&row).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (s *SettingService) SetCertFile(webCertFile string) error {

@@ -209,37 +209,61 @@ func applyNftTable(name, script string) error {
 	}
 	checkName := name + "_check"
 	checkScript := strings.Replace(script, "table inet "+name, "table inet "+checkName, 1)
-	check := exec.Command("nft", "-c", "-f", "-")
-	check.Stdin = strings.NewReader(checkScript)
-	if out, err := check.CombinedOutput(); err != nil {
+	if out, err := runNFT(checkScript, "-c", "-f", "-"); err != nil {
 		return fmt.Errorf("invalid nft policy: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	_ = exec.Command("nft", "delete", "table", "inet", name).Run()
-	cmd := exec.Command("nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(script)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	// Replace a live table in one transaction, so a failed or timed out
+	// update does not delete the previous counters and limits.
+	if _, err := runNFT("", "list", "table", "inet", name); err == nil {
+		script = "delete table inet " + name + "\n" + script
+	}
+	if out, err := runNFT(script, "-f", "-"); err != nil {
 		return fmt.Errorf("nft apply failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
+func runNFT(input string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "nft", args...)
+	cmd.WaitDelay = time.Second
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
+	return cmd.CombinedOutput()
+}
+
 func buildSSHPolicy(users []model.SshUser) (string, string, error) {
 	refreshUIDs()
 	sort.Slice(users, func(i, j int) bool { return users[i].Id < users[j].Id })
-	var declarations, outputRules, inputRules strings.Builder
+	uids := make([]int, len(users))
 	var signature strings.Builder
 	for i := range users {
 		u := users[i]
 		uid, err := userUID(u.Username)
 		if err != nil {
 			logger.Warningf("ssh-manager: %v", err)
+			uids[i] = -1
 			continue
 		}
+		uids[i] = uid
+		fmt.Fprintf(&signature, "%d:%d:%t:%d:%d;", u.Id, uid, u.SpeedLimit, u.DownloadMbps, u.UploadMbps)
+	}
+	sig := fmt.Sprintf("%x", sha256.Sum256([]byte(signature.String())))
+	if sig == sshPolicySignature {
+		return sig, "", nil
+	}
+	var declarations, outputRules, inputRules strings.Builder
+	for i, uid := range uids {
+		if uid < 0 {
+			continue
+		}
+		u := users[i]
 		upCounter := sshCounterName(u.Id, "up")
 		downCounter := sshCounterName(u.Id, "down")
 		mark := sshMark(u.Id)
-		fmt.Fprintf(&signature, "%d:%d:%t:%d:%d;", u.Id, uid, u.SpeedLimit, u.DownloadMbps, u.UploadMbps)
+
 		fmt.Fprintf(&declarations, "  counter %s {}\n  counter %s {}\n", upCounter, downCounter)
 		fmt.Fprintf(&outputRules, "    meta skuid %d meta mark set %d\n", uid, mark)
 		fmt.Fprintf(&outputRules, "    meta mark %d ct mark set meta mark counter name %s\n", mark, upCounter)
@@ -251,7 +275,7 @@ func buildSSHPolicy(users []model.SshUser) (string, string, error) {
 			inputRules.WriteString(nftRateRule(mark, u.DownloadMbps, ""))
 		}
 	}
-	sig := fmt.Sprintf("%x", sha256.Sum256([]byte(signature.String())))
+
 	script := fmt.Sprintf("table inet %s {\n%s  chain output {\n    type filter hook output priority mangle; policy accept;\n%s  }\n  chain prerouting {\n    type filter hook prerouting priority mangle; policy accept;\n    ct mark != 0 meta mark set ct mark\n%s  }\n}\n", sshNftTable, declarations.String(), outputRules.String(), inputRules.String())
 	return sig, script, nil
 }

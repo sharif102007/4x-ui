@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
-	"os/exec"
+
 	"sort"
 	"strings"
 	"sync"
@@ -318,7 +318,7 @@ func applyXraySpeedPolicy(limits []xrayBandwidthLimit) error {
 	defer xrayPolicyMu.Unlock()
 	if len(limits) == 0 {
 		if xrayPolicySignature != "" {
-			_ = exec.Command("nft", "delete", "table", "inet", xrayNftTable).Run()
+			_, _ = runNFT("", "delete", "table", "inet", xrayNftTable)
 			xrayPolicySignature = ""
 		}
 		setXraySpeedLimitPresence(false)
@@ -328,7 +328,7 @@ func applyXraySpeedPolicy(limits []xrayBandwidthLimit) error {
 	if sig == xrayPolicySignature {
 		// A firewall reload can remove the table while the panel process is
 		// still alive. Verify it exists before trusting the in-memory cache.
-		if err := exec.Command("nft", "list", "table", "inet", xrayNftTable).Run(); err == nil {
+		if _, err := runNFT("", "list", "table", "inet", xrayNftTable); err == nil {
 			return nil
 		}
 	}

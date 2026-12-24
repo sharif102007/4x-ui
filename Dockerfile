@@ -29,7 +29,6 @@ WORKDIR /app
 RUN apk add --no-cache --update \
   ca-certificates \
   tzdata \
-  fail2ban \
   bash \
   curl \
   nftables \
@@ -44,12 +43,9 @@ COPY --from=builder /app/limits-diag.sh /app/
 COPY --from=builder /app/4xui-shaper.sh /app/
 
 
-# Configure fail2ban
-RUN rm -f /etc/fail2ban/jail.d/alpine-ssh.conf \
-  && cp /etc/fail2ban/jail.conf /etc/fail2ban/jail.local \
-  && sed -i "s/^\[ssh\]$/&\nenabled = false/" /etc/fail2ban/jail.local \
-  && sed -i "s/^\[sshd\]$/&\nenabled = false/" /etc/fail2ban/jail.local \
-  && sed -i "s/#allowipv6 = auto/allowipv6 = auto/g" /etc/fail2ban/fail2ban.conf
+# Optional IP-limit support is separate from the speed limiter.
+ARG WITH_FAIL2BAN=false
+RUN if [ "$WITH_FAIL2BAN" = true ]; then apk add --no-cache fail2ban && rm -f /etc/fail2ban/jail.d/alpine-ssh.conf; fi
 
 RUN chmod +x \
   /app/DockerEntrypoint.sh \
@@ -59,7 +55,7 @@ RUN chmod +x \
   /app/4xui-shaper.sh \
   /usr/bin/x-ui
 
-ENV XUI_ENABLE_FAIL2BAN="true"
+ENV XUI_ENABLE_FAIL2BAN="false"
 ENV XUI_MAIN_FOLDER="/app"
 EXPOSE 2053
 VOLUME [ "/etc/x-ui" ]

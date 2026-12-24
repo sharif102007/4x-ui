@@ -43,12 +43,13 @@ const (
 )
 
 type Status struct {
-	T           time.Time `json:"-"`
-	Cpu         float64   `json:"cpu"`
-	CpuCores    int       `json:"cpuCores"`
-	LogicalPro  int       `json:"logicalPro"`
-	CpuSpeedMhz float64   `json:"cpuSpeedMhz"`
-	Mem         struct {
+	socketSample time.Time
+	T            time.Time `json:"-"`
+	Cpu          float64   `json:"cpu"`
+	CpuCores     int       `json:"cpuCores"`
+	LogicalPro   int       `json:"logicalPro"`
+	CpuSpeedMhz  float64   `json:"cpuSpeedMhz"`
+	Mem          struct {
 		Current uint64 `json:"current"`
 		Total   uint64 `json:"total"`
 	} `json:"mem"`
@@ -178,6 +179,30 @@ func procUsage(pid int) (uint64, uint32) {
 	}
 	return rss * 1024, threads
 }
+
+var processorInfo struct {
+	sync.Mutex
+	next  time.Time
+	cores int
+	mhz   float64
+}
+
+func readProcessorInfo() (int, float64) {
+	c := &processorInfo
+	c.Lock()
+	defer c.Unlock()
+	if time.Now().After(c.next) {
+		c.next = time.Now().Add(time.Minute)
+		if n, err := cpu.Counts(false); err == nil {
+			c.cores = n
+		}
+		if info, err := cpu.Info(); err == nil && len(info) > 0 {
+			c.mhz = info[0].Mhz
+		}
+	}
+	return c.cores, c.mhz
+}
+
 func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	now := time.Now()
 	status := &Status{
@@ -187,25 +212,12 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 	percents, err := cpu.Percent(0, false)
 	if err != nil {
 		logger.Warning("get cpu percent failed:", err)
-	} else {
+	} else if len(percents) > 0 {
 		status.Cpu = percents[0]
 	}
 
-	status.CpuCores, err = cpu.Counts(false)
-	if err != nil {
-		logger.Warning("get cpu cores count failed:", err)
-	}
-
+	status.CpuCores, status.CpuSpeedMhz = readProcessorInfo()
 	status.LogicalPro = runtime.NumCPU()
-	cpuInfos, err := cpu.Info()
-	if err != nil {
-		logger.Warning("get cpu info failed:", err)
-	} else if len(cpuInfos) > 0 {
-		cpuInfo := cpuInfos[0]
-		status.CpuSpeedMhz = cpuInfo.Mhz // setting CPU speed in MHz
-	} else {
-		logger.Warning("could not find cpu info")
-	}
 
 	upTime, err := host.Uptime()
 	if err != nil {
@@ -265,14 +277,13 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 		logger.Warning("can not find io counters")
 	}
 
-	status.TcpCount, err = sys.GetTCPCount()
-	if err != nil {
-		logger.Warning("get tcp connections failed:", err)
-	}
-
-	status.UdpCount, err = sys.GetUDPCount()
-	if err != nil {
-		logger.Warning("get udp connections failed:", err)
+	// Walking every socket is expensive on busy hosts. Keep an independent sample time.
+	if lastStatus != nil && now.Sub(lastStatus.socketSample) < 10*time.Second {
+		status.TcpCount, status.UdpCount, status.socketSample = lastStatus.TcpCount, lastStatus.UdpCount, lastStatus.socketSample
+	} else {
+		status.socketSample = now
+		status.TcpCount, _ = sys.GetTCPCount()
+		status.UdpCount, _ = sys.GetUDPCount()
 	}
 
 	status.PublicIP.IPv4, status.PublicIP.IPv6 = cachedPublicIPs()
@@ -309,25 +320,17 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 }
 
 func (s *ServerService) GetXrayVersions() ([]string, error) {
-	const (
-		XrayURL    = "https://api.github.com/repos/XTLS/Xray-core/releases"
-		bufferSize = 8192
-	)
-
-	resp, err := http.Get(XrayURL)
+	const XrayURL = "https://api.github.com/repos/XTLS/Xray-core/releases"
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(XrayURL)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-
-	buffer := bytes.NewBuffer(make([]byte, bufferSize))
-	buffer.Reset()
-	if _, err := buffer.ReadFrom(resp.Body); err != nil {
-		return nil, err
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("release lookup: %s", resp.Status)
 	}
-
 	var releases []Release
-	if err := json.Unmarshal(buffer.Bytes(), &releases); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&releases); err != nil {
 		return nil, err
 	}
 
@@ -396,12 +399,15 @@ func (s *ServerService) downloadXRay(version string) (string, error) {
 
 	fileName := fmt.Sprintf("Xray-%s-%s.zip", osName, arch)
 	url := fmt.Sprintf("https://github.com/XTLS/Xray-core/releases/download/%s/%s", version, fileName)
-	resp, err := http.Get(url)
+	resp, err := (&http.Client{Timeout: 3 * time.Minute}).Get(url)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("download Xray: %s", resp.Status)
+	}
 	os.Remove(fileName)
 	file, err := os.Create(fileName)
 	if err != nil {
@@ -479,7 +485,10 @@ func (s *ServerService) GetLogs(count string, level string, syslog string) []str
 	if syslog == "true" {
 		cmdArgs := []string{"journalctl", "-u", "x-ui", "--no-pager", "-n", count, "-p", level}
 		// Run the command
-		cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
+		cmd.WaitDelay = time.Second
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		err := cmd.Run()
@@ -665,7 +674,10 @@ func (s *ServerService) ImportDB(file multipart.File) error {
 
 func (s *ServerService) GetNewX25519Cert() (interface{}, error) {
 	// Run the command
-	cmd := exec.Command(xray.GetBinaryPath(), "x25519")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, xray.GetBinaryPath(), "x25519")
+	cmd.WaitDelay = time.Second
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	err := cmd.Run()

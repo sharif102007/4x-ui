@@ -11,6 +11,10 @@ function LOGD() {
     echo -e "${yellow}[DEG] $* ${plain}"
 }
 
+function LOGW() {
+    echo -e "$yellow[WARN] $* $plain" >&2
+}
+
 function LOGE() {
     echo -e "${red}[ERR] $* ${plain}"
 }
@@ -77,6 +81,55 @@ mkdir -p "${log_folder}"
 iplimit_log_path="${log_folder}/3xipl.log"
 iplimit_banned_log_path="${log_folder}/3xipl-banned.log"
 
+# Bound external commands even when a child ignores SIGTERM.
+panel_timeout() {
+    local limit="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout -k 3 "$limit" "$@"
+    else
+        LOGE "Install the timeout command (coreutils) to run this operation." >&2
+        return 127
+    fi
+}
+
+panel_action() {
+    local action="$1" rc=0
+    LOGI "Requesting x-ui $action (up to 20 seconds)..."
+    if [[ $release == alpine ]]; then
+        panel_timeout 20 rc-service x-ui "$action" || rc=$?
+    else
+        panel_timeout 20 systemctl --no-pager "$action" x-ui || rc=$?
+    fi
+    if (( rc != 0 )); then
+        LOGE "x-ui $action failed or timed out ($rc). Check service status before retrying."
+        [[ $release == alpine ]] || LOGI "journalctl -u x-ui -n 30 --no-pager"
+        return "$rc"
+    fi
+}
+
+apply_panel_certificate() {
+    local pid="" bin="$xui_folder/x-ui"
+    LOGI "Checking and saving the panel certificate..."
+    if ! panel_timeout 15 "$bin" cert -webCert "$1" -webCertKey "$2"; then
+        LOGE "Certificate configuration failed or timed out."
+        return 1
+    fi
+    if [[ $release == alpine ]]; then
+        [[ -r /run/x-ui.pid ]] && read -r pid < /run/x-ui.pid
+    else
+        pid=$(panel_timeout 4 systemctl show -p MainPID --value x-ui 2>/dev/null)
+    fi
+    # Never signal another process, a stale pidfile or a pre-upgrade binary.
+    if [[ "$pid" =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef "$bin" ]] &&
+        [[ $(panel_timeout 3 "$bin" -v) == 1.2.2 ]] && kill -USR1 "$pid"; then
+        LOGI "Requested live panel TLS reload. Xray and SSH stay running."
+        return 0
+    fi
+    LOGI "Live reload unavailable. Applying settings via a service restart."
+    panel_action restart
+}
+
 confirm() {
     if [[ $# > 1 ]]; then
         echo && read -rp "$1 [Default $2]: " temp
@@ -108,7 +161,7 @@ before_show_menu() {
 }
 
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/sharif102007/4x-ui/main/install.sh)
+    bash <(curl -fsSL --connect-timeout 10 --max-time 45 https://raw.githubusercontent.com/sharif102007/4x-ui/main/install.sh)
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -127,7 +180,7 @@ update() {
         fi
         return 0
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/sharif102007/4x-ui/main/update.sh)
+    bash <(curl -fsSL --connect-timeout 10 --max-time 45 https://raw.githubusercontent.com/sharif102007/4x-ui/main/update.sh)
     if [[ $? == 0 ]]; then
         LOGI "Update is complete, Panel has automatically restarted "
         before_show_menu
@@ -374,7 +427,7 @@ uninstall() {
     echo ""
     echo -e "Uninstalled Successfully.\n"
     echo "If you need to install this panel again, you can use below command:"
-    echo -e "${green}bash <(curl -Ls https://raw.githubusercontent.com/sharif102007/4x-ui/main/install.sh)${plain}"
+    echo -e "${green}bash <(curl -fsSL --connect-timeout 10 --max-time 45 https://raw.githubusercontent.com/sharif102007/4x-ui/main/install.sh)${plain}"
     echo ""
     # Trap the SIGTERM signal
     trap delete_script SIGTERM
@@ -559,12 +612,7 @@ start() {
         echo ""
         LOGI "Panel is running, No need to start again, If you need to restart, please select restart"
     else
-        if [[ $release == "alpine" ]]; then
-            rc-service x-ui start
-        else
-            systemctl start x-ui
-        fi
-        sleep 2
+        panel_action start || return 1
         check_status
         if [[ $? == 0 ]]; then
             LOGI "x-ui Started Successfully"
@@ -584,12 +632,7 @@ stop() {
         echo ""
         LOGI "Panel stopped, No need to stop again!"
     else
-        if [[ $release == "alpine" ]]; then
-            rc-service x-ui stop
-        else
-            systemctl stop x-ui
-        fi
-        sleep 2
+        panel_action stop || return 1
         check_status
         if [[ $? == 1 ]]; then
             LOGI "x-ui and xray stopped successfully"
@@ -604,15 +647,10 @@ stop() {
 }
 
 restart() {
-    if [[ $release == "alpine" ]]; then
-        rc-service x-ui restart
-    else
-        systemctl restart x-ui
-    fi
-    sleep 2
+    panel_action restart || return 1
     check_status
     if [[ $? == 0 ]]; then
-        LOGI "x-ui and xray Restarted successfully"
+        LOGI "x-ui restart completed. Check Xray status separately."
     else
         LOGE "Panel restart failed, Probably because it takes longer than two seconds to start, Please check the log information later"
     fi
@@ -622,11 +660,7 @@ restart() {
 }
 
 restart_xray() {
-    if [[ $release == "alpine" ]]; then
-        rc-service x-ui reload
-    else
-        systemctl reload x-ui
-    fi
+    panel_action reload || return 1
     LOGI "xray-core Restart signal sent successfully, Please check the log information to confirm whether xray restarted successfully"
     sleep 2
     show_xray_status
@@ -639,7 +673,7 @@ status() {
     if [[ $release == "alpine" ]]; then
         rc-service x-ui status
     else
-        systemctl status x-ui -l
+        panel_timeout 5 systemctl --no-pager status x-ui -l
     fi
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -820,7 +854,7 @@ enable_bbr() {
 }
 
 update_shell() {
-    curl -fLRo /usr/bin/x-ui -z /usr/bin/x-ui https://github.com/sharif102007/4x-ui/raw/main/x-ui.sh
+    curl --connect-timeout 10 --max-time 45 -fLRo /usr/bin/x-ui -z /usr/bin/x-ui https://github.com/sharif102007/4x-ui/raw/main/x-ui.sh
     if [[ $? != 0 ]]; then
         echo ""
         LOGE "Failed to download script, Please check whether the machine can connect Github"
@@ -838,7 +872,7 @@ check_status() {
         if [[ ! -f /etc/init.d/x-ui ]]; then
             return 2
         fi
-        if [[ $(rc-service x-ui status | grep -F 'status: started' -c) == 1 ]]; then
+        if [[ $(panel_timeout 4 rc-service x-ui status | grep -F 'status: started' -c) == 1 ]]; then
             return 0
         else
             return 1
@@ -847,12 +881,7 @@ check_status() {
         if [[ ! -f ${xui_service}/x-ui.service ]]; then
             return 2
         fi
-        temp=$(systemctl status x-ui | grep Active | awk '{print $3}' | cut -d "(" -f2 | cut -d ")" -f1)
-        if [[ "${temp}" == "running" ]]; then
-            return 0
-        else
-            return 1
-        fi
+        panel_timeout 4 systemctl is-active --quiet x-ui || return 1
     fi
 }
 
@@ -864,7 +893,7 @@ check_enabled() {
             return 1
         fi
     else
-        temp=$(systemctl is-enabled x-ui)
+        temp=$(panel_timeout 4 systemctl is-enabled x-ui)
         if [[ "${temp}" == "enabled" ]]; then
             return 0
         else
@@ -1161,7 +1190,7 @@ update_geofiles() {
     for dat in "${dat_files[@]}"; do
         # Remove suffix for remote filename (e.g., geoip_IR -> geoip)
         remote_file="${dat%%_*}"
-        curl -fLRo ${xui_folder}/bin/${dat}.dat -z ${xui_folder}/bin/${dat}.dat \
+        curl --connect-timeout 10 --max-time 150 -fLRo ${xui_folder}/bin/${dat}.dat -z ${xui_folder}/bin/${dat}.dat \
             https://github.com/${dat_source}/releases/latest/download/${remote_file}.dat
     done
 }
@@ -1248,7 +1277,7 @@ install_acme() {
     LOGI "Installing acme.sh..."
     cd ~ || return 1 # Ensure you can change to the home directory
 
-    curl -s https://get.acme.sh | sh
+    ( set -o pipefail; curl -fsSL --connect-timeout 8 --max-time 35 https://get.acme.sh | panel_timeout 90 sh )
     if [ $? -ne 0 ]; then
         LOGE "Installation of acme.sh failed."
         return 1
@@ -1268,7 +1297,7 @@ ssl_cert_issue_main() {
     echo -e "${green}\t6.${plain} Get SSL for IP Address (6-day cert, auto-renews)"
     echo -e "${green}\t0.${plain} Back to Main Menu"
 
-    read -rp "Choose an option: " choice
+    read -rp "Choose an option: " choice || return 1
     case "$choice" in
         0)
             show_menu
@@ -1285,9 +1314,9 @@ ssl_cert_issue_main() {
                 echo "Existing domains:"
                 echo "$domains"
                 read -rp "Please enter a domain from the list to revoke the certificate: " domain
-                if echo "$domains" | grep -qw "$domain"; then
-                    ~/.acme.sh/acme.sh --revoke -d ${domain}
-                    LOGI "Certificate revoked for domain: $domain"
+                if grep -Fxq -- "$domain" <<< "$domains"; then
+                    panel_timeout 90 ~/.acme.sh/acme.sh --revoke -d "$domain" &&
+                        LOGI "Certificate revoked for domain $domain" || LOGE "Revocation failed or timed out"
                 else
                     echo "Invalid domain entered."
                 fi
@@ -1302,9 +1331,9 @@ ssl_cert_issue_main() {
                 echo "Existing domains:"
                 echo "$domains"
                 read -rp "Please enter a domain from the list to renew the SSL certificate: " domain
-                if echo "$domains" | grep -qw "$domain"; then
-                    ~/.acme.sh/acme.sh --renew -d ${domain} --force
-                    LOGI "Certificate forcefully renewed for domain: $domain"
+                if grep -Fxq -- "$domain" <<< "$domains"; then
+                    panel_timeout 300 ~/.acme.sh/acme.sh --renew -d "$domain" --force &&
+                        LOGI "Certificate renewed for domain $domain" || LOGE "Renewal failed or timed out"
                 else
                     echo "Invalid domain entered."
                 fi
@@ -1340,16 +1369,15 @@ ssl_cert_issue_main() {
                 echo "$domains"
                 read -rp "Please choose a domain to set the panel paths: " domain
 
-                if echo "$domains" | grep -qw "$domain"; then
+                if grep -Fxq -- "$domain" <<< "$domains"; then
                     local webCertFile="/root/cert/${domain}/fullchain.pem"
                     local webKeyFile="/root/cert/${domain}/privkey.pem"
 
                     if [[ -f "${webCertFile}" && -f "${webKeyFile}" ]]; then
-                        ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+                        apply_panel_certificate "$webCertFile" "$webKeyFile" || return 1
                         echo "Panel paths set for domain: $domain"
                         echo "  - Certificate File: $webCertFile"
                         echo "  - Private Key File: $webKeyFile"
-                        restart
                     else
                         echo "Certificate or private key not found for domain: $domain."
                     fi
@@ -1382,8 +1410,10 @@ ssl_cert_issue_for_ip() {
     LOGI "Starting automatic SSL certificate generation for server IP..."
     LOGI "Using Let's Encrypt shortlived profile (~6 days validity, auto-renews)"
 
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
+    local panel_settings existing_webBasePath existing_port
+    panel_settings=$(panel_timeout 12 "$xui_folder/x-ui" setting -show true) || { LOGE "Reading panel settings failed or timed out"; return 1; }
+    existing_webBasePath=$(awk '/^webBasePath:/ {print $2;exit}' <<< "$panel_settings")
+    existing_port=$(awk '/^port:/ {print $2;exit}' <<< "$panel_settings")
 
     # Get server IP
     local server_ip=$(curl -s --max-time 3 https://api.ipify.org)
@@ -1413,34 +1443,10 @@ ssl_cert_issue_for_ip() {
         fi
     fi
 
-    # install socat
-    case "${release}" in
-        ubuntu | debian | armbian)
-            apt-get update > /dev/null 2>&1 && apt-get install socat -y > /dev/null 2>&1
-            ;;
-        fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
-            dnf -y update > /dev/null 2>&1 && dnf -y install socat > /dev/null 2>&1
-            ;;
-        centos)
-            if [[ "${VERSION_ID}" =~ ^7 ]]; then
-                yum -y update > /dev/null 2>&1 && yum -y install socat > /dev/null 2>&1
-            else
-                dnf -y update > /dev/null 2>&1 && dnf -y install socat > /dev/null 2>&1
-            fi
-            ;;
-        arch | manjaro | parch)
-            pacman -Sy --noconfirm socat > /dev/null 2>&1
-            ;;
-        opensuse-tumbleweed | opensuse-leap)
-            zypper refresh > /dev/null 2>&1 && zypper -q install -y socat > /dev/null 2>&1
-            ;;
-        alpine)
-            apk add socat curl openssl > /dev/null 2>&1
-            ;;
-        *)
-            LOGW "Unsupported OS for automatic socat installation"
-            ;;
-    esac
+    if ! command -v socat >/dev/null; then
+        LOGE "Install socat to issue a standalone certificate."
+        return 1
+    fi
 
     # Create certificate directory
     certPath="/root/cert/ip"
@@ -1490,11 +1496,11 @@ ssl_cert_issue_for_ip() {
     done
 
     # Reload command - restarts panel after renewal
-    local reloadCmd="systemctl restart x-ui 2>/dev/null || rc-service x-ui restart 2>/dev/null"
+    local reloadCmd='if [ "$XUI_INSTALLING_CERT" != 1 ]; then if command -v systemctl >/dev/null; then systemctl --no-block restart x-ui; else timeout 20 rc-service x-ui restart; fi; fi'
 
     # issue the certificate for IP with shortlived profile
-    ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force
-    ~/.acme.sh/acme.sh --issue \
+    panel_timeout 30 ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force
+    panel_timeout 300 ~/.acme.sh/acme.sh --issue \
         ${domain_args} \
         --standalone \
         --server letsencrypt \
@@ -1515,12 +1521,10 @@ ssl_cert_issue_for_ip() {
     fi
 
     # Install the certificate
-    # Note: acme.sh may report "Reload error" and exit non-zero if reloadcmd fails,
-    # but the cert files are still installed. We check for files instead of exit code.
-    ~/.acme.sh/acme.sh --installcert -d ${server_ip} \
+    XUI_INSTALLING_CERT=1 panel_timeout 60 ~/.acme.sh/acme.sh --installcert -d ${server_ip} \
         --key-file "${certPath}/privkey.pem" \
         --fullchain-file "${certPath}/fullchain.pem" \
-        --reloadcmd "${reloadCmd}" 2>&1 || true
+        --reloadcmd "${reloadCmd}" </dev/null || { LOGE "ACME install failed or timed out"; return 1; }
 
     # Verify certificate files exist (don't rely on exit code - reloadcmd failure causes non-zero)
     if [[ ! -f "${certPath}/fullchain.pem" || ! -f "${certPath}/privkey.pem" ]]; then
@@ -1534,8 +1538,7 @@ ssl_cert_issue_for_ip() {
 
     LOGI "Certificate files installed successfully"
 
-    # enable auto-renew
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade > /dev/null 2>&1
+    # Preserve the ACME cron settings.
     chmod 600 $certPath/privkey.pem 2> /dev/null
     chmod 644 $certPath/fullchain.pem 2> /dev/null
 
@@ -1544,14 +1547,12 @@ ssl_cert_issue_for_ip() {
     local webKeyFile="${certPath}/privkey.pem"
 
     if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
-        ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+        apply_panel_certificate "$webCertFile" "$webKeyFile" || return 1
         LOGI "Certificate configured for panel"
         LOGI "  - Certificate File: $webCertFile"
         LOGI "  - Private Key File: $webKeyFile"
         LOGI "  - Validity: ~6 days (auto-renews via acme.sh cron)"
         echo -e "${green}Access URL: https://${server_ip}:${existing_port}${existing_webBasePath}${plain}"
-        LOGI "Panel will restart to apply SSL certificate..."
-        restart
         return 0
     else
         LOGE "Certificate files not found after installation"
@@ -1605,7 +1606,7 @@ ensure_acme_cron() {
         return 0
     fi
     LOGW "acme.sh renewal cron missing, reinstalling it"
-    "$(acme_bin)" --install-cronjob > /dev/null 2>&1 || true
+    panel_timeout 15 "$(acme_bin)" --install-cronjob > /dev/null 2>&1 || LOGW "Check the ACME renewal cron entry."
 }
 
 # Who is listening on port 80? Echoes "free", "panel" or the offending process.
@@ -1654,19 +1655,19 @@ ssl_cert_auto() {
     mkdir -p "$(dirname "${fullchain}")" "$(dirname "${keyfile}")"
     reloadCmd="systemctl restart x-ui 2>/dev/null || rc-service x-ui restart 2>/dev/null"
 
-    "${acme}" --set-default-ca --server letsencrypt > /dev/null 2>&1
+    panel_timeout 30 "${acme}" --set-default-ca --server letsencrypt > /dev/null 2>&1
 
     local issued=1
     if have_cf_credentials; then
         LOGI "Cloudflare credentials found, using DNS-01 (no open port required)"
-        "${acme}" --issue --dns dns_cf -d "${domain}" && issued=0
+        panel_timeout 300 "${acme}" --issue --dns dns_cf -d "${domain}" && issued=0
     else
         local owner
         owner="$(port80_owner)"
         case "${owner}" in
             free)
                 LOGI "Port 80 is free, using standalone HTTP-01"
-                "${acme}" --issue -d "${domain}" --standalone --httpport 80 && issued=0
+                panel_timeout 300 "${acme}" --issue -d "${domain}" --standalone --httpport 80 && issued=0
                 ;;
             panel)
                 LOGW "Port 80 is held by the panel; stopping it for the challenge"
@@ -1674,7 +1675,7 @@ ssl_cert_auto() {
                 trap 'systemctl start x-ui 2>/dev/null || rc-service x-ui start 2>/dev/null' RETURN
                 systemctl stop x-ui 2> /dev/null || rc-service x-ui stop 2> /dev/null
                 sleep 2
-                "${acme}" --issue -d "${domain}" --standalone --httpport 80 && issued=0
+                panel_timeout 300 "${acme}" --issue -d "${domain}" --standalone --httpport 80 && issued=0
                 ;;
             *)
                 LOGE "Port 80 is used by an unrelated process: ${owner}"
@@ -1694,7 +1695,7 @@ ssl_cert_auto() {
 
     # Reload failures make acme.sh exit non-zero even when the files were
     # written, so verify by looking at the files instead of the exit code.
-    "${acme}" --installcert -d "${domain}" \
+    panel_timeout 60 "${acme}" --installcert -d "${domain}" \
         --key-file "${keyfile}" \
         --fullchain-file "${fullchain}" \
         --reloadcmd "${reloadCmd}" 2>&1 || true
@@ -1792,8 +1793,10 @@ ssl_cert_renew_all() {
 }
 
 ssl_cert_issue() {
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
+    local panel_settings existing_webBasePath existing_port
+    panel_settings=$(panel_timeout 12 "$xui_folder/x-ui" setting -show true) || { LOGE "Reading panel settings failed or timed out"; return 1; }
+    existing_webBasePath=$(awk '/^webBasePath:/ {print $2;exit}' <<< "$panel_settings")
+    existing_port=$(awk '/^port:/ {print $2;exit}' <<< "$panel_settings")
     # check for acme.sh first
     if ! command -v ~/.acme.sh/acme.sh &> /dev/null; then
         echo "acme.sh could not be found. we will install it"
@@ -1804,45 +1807,10 @@ ssl_cert_issue() {
         fi
     fi
 
-    # install socat
-    case "${release}" in
-        ubuntu | debian | armbian)
-            apt-get update > /dev/null 2>&1 && apt-get install socat -y > /dev/null 2>&1
-            ;;
-        fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
-            dnf -y update > /dev/null 2>&1 && dnf -y install socat > /dev/null 2>&1
-            ;;
-        centos)
-            if [[ "${VERSION_ID}" =~ ^7 ]]; then
-                yum -y update > /dev/null 2>&1 && yum -y install socat > /dev/null 2>&1
-            else
-                dnf -y update > /dev/null 2>&1 && dnf -y install socat > /dev/null 2>&1
-            fi
-            ;;
-        arch | manjaro | parch)
-            pacman -Sy --noconfirm socat > /dev/null 2>&1
-            ;;
-        opensuse-tumbleweed | opensuse-leap)
-            zypper refresh > /dev/null 2>&1 && zypper -q install -y socat > /dev/null 2>&1
-            ;;
-        alpine)
-            apk add socat curl openssl > /dev/null 2>&1
-            ;;
-        *)
-            LOGW "Unsupported OS for automatic socat installation"
-            ;;
-    esac
-    if [ $? -ne 0 ]; then
-        LOGE "install socat failed, please check logs"
-        exit 1
-    else
-        LOGI "install socat succeed..."
-    fi
-
     # get the domain here, and we need to verify it
     local domain=""
     while true; do
-        read -rp "Please enter your domain name: " domain
+        read -rp "Please enter your domain name: " domain || return 1
         domain="${domain// /}" # Trim whitespace
 
         if [[ -z "$domain" ]]; then
@@ -1862,13 +1830,15 @@ ssl_cert_issue() {
 
     # detect existing certificate and reuse it if present
     local cert_exists=0
-    if ~/.acme.sh/acme.sh --list 2> /dev/null | awk '{print $1}' | grep -Fxq "${domain}"; then
+    local certList certInfo
+    certList=$(panel_timeout 12 ~/.acme.sh/acme.sh --list) || {
+        LOGE "Could not list ACME certificates. No new certificate requested."
+        return 1
+    }
+    certInfo=$(awk -v d="$domain" '$1==d {print;exit}' <<< "$certList")
+    if [[ -n "$certInfo" ]]; then
         cert_exists=1
-        local certInfo=$(~/.acme.sh/acme.sh --list 2> /dev/null | grep -F "${domain}")
-        LOGI "Existing certificate found for ${domain}, will reuse it."
-        [[ -n "${certInfo}" ]] && LOGI "${certInfo}"
-    else
-        LOGI "Your domain is ready for issuing certificates now..."
+        LOGI "Reusing the existing certificate for $domain."
     fi
 
     # create a directory for the certificate
@@ -1880,39 +1850,38 @@ ssl_cert_issue() {
     # all that is needed.
     mkdir -p "$certPath"
 
-    # get the port number for the standalone server
-    local WebPort=80
-    read -rp "Please choose which port to use (default is 80): " WebPort
-    if [[ ${WebPort} -gt 65535 || ${WebPort} -lt 1 ]]; then
-        LOGE "Your input ${WebPort} is invalid, will use default port 80."
-        WebPort=80
-    fi
-    LOGI "Will use port: ${WebPort} to issue certificates. Please make sure this port is open."
-
-    if [[ ${cert_exists} -eq 0 ]]; then
+    if [[ $cert_exists == 0 ]]; then
+        if ! command -v socat >/dev/null; then
+            LOGE "Install socat to issue a standalone certificate."
+            return 1
+        fi
+        local WebPort
+        read -rp "Standalone HTTP port [80]: " WebPort || return 1
+        WebPort=${WebPort:-80}
+        if [[ ! $WebPort =~ ^[0-9]{1,5}$ ]] || (( 10#$WebPort < 1 || 10#$WebPort > 65535 )); then
+            LOGE "Invalid TCP port."
+            return 1
+        fi
+        LOGI "Requesting certificate on port $WebPort (up to 300 seconds)..."
         # issue the certificate
-        ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force
-        ~/.acme.sh/acme.sh --issue -d ${domain} --standalone --httpport ${WebPort}
+        panel_timeout 30 ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force
+        panel_timeout 300 ~/.acme.sh/acme.sh --issue -d "$domain" --standalone --httpport "$WebPort"
         if [ $? -ne 0 ]; then
             LOGE "Issuing certificate failed, please check logs."
-            rm -rf ~/.acme.sh/${domain}
-            exit 1
+            return 1
         else
-            LOGE "Issuing certificate succeeded, installing certificates..."
+            LOGI "Issuing certificate succeeded, installing certificates..."
         fi
     else
         LOGI "Using existing certificate, installing certificates..."
     fi
 
-    # Restart the unit directly instead of shelling back into this script.
-    # `x-ui restart` starts a second copy of x-ui.sh, which calls systemctl
-    # itself and then polls status with its own sleep - all of it invisible when
-    # acme.sh output is captured, which made a slow restart look like a freeze.
-    reloadCmd="systemctl restart x-ui 2>/dev/null || rc-service x-ui restart 2>/dev/null"
-
-    LOGI "Default --reloadcmd for ACME is: ${yellow}systemctl restart x-ui"
-    LOGI "This command will run on every certificate issue and renew."
-    read -rp "Would you like to modify --reloadcmd for ACME? (y/n): " setReloadcmd
+    # Do not restart the panel inside the initial installation. Future
+    # renewals still refresh all certificate consumers, including Xray.
+    local reloadCmd='if [ "$XUI_INSTALLING_CERT" != 1 ]; then if command -v systemctl >/dev/null; then systemctl --no-block restart x-ui; else timeout 20 rc-service x-ui restart; fi; fi'
+    local setReloadcmd=""
+    LOGI "Default renewal hook restarts x-ui on future renewals."
+    read -r -t 10 -p "Customize the renewal command? [y/N, default in 10s] " setReloadcmd || echo
     if [[ "$setReloadcmd" == "y" || "$setReloadcmd" == "Y" ]]; then
         echo -e "\n${green}\t1.${plain} Preset: systemctl reload nginx ; x-ui restart"
         echo -e "${green}\t2.${plain} Input your own command"
@@ -1934,75 +1903,31 @@ ssl_cert_issue() {
         esac
     fi
 
-    # install the certificate
-    #
-    # The output was previously swallowed by $( ), so nothing acme.sh or the
-    # reload command printed reached the screen. With a slow panel restart that
-    # presented as a hang with a blinking cursor and no way to tell what was
-    # happening. Stream it and keep a copy for the checks below, and put a
-    # ceiling on it so a wedged reload command cannot block forever.
-    local installOutput="" installLog="" installRc=0
-    installLog=$(mktemp)
-    local -a installCmd=(~/.acme.sh/acme.sh --installcert -d "${domain}"
-        --key-file "/root/cert/${domain}/privkey.pem"
-        --fullchain-file "/root/cert/${domain}/fullchain.pem"
-        --reloadcmd "${reloadCmd}")
-    if command -v timeout > /dev/null 2>&1; then
-        timeout 180 "${installCmd[@]}" 2>&1 | tee "${installLog}"
-    else
-        "${installCmd[@]}" 2>&1 | tee "${installLog}"
-    fi
-    installRc=${PIPESTATUS[0]}
-    installOutput=$(cat "${installLog}" 2> /dev/null)
-    rm -f "${installLog}"
-    if [[ ${installRc} -eq 124 ]]; then
-        LOGE "acme.sh --installcert timed out after 180s - the reload command did not return."
-        LOGE "Check: systemctl status x-ui  and  journalctl -u x-ui -n 50"
-    fi
-
-    local installWroteFiles=0
-    if echo "${installOutput}" | grep -q "Installing key to:" && echo "${installOutput}" | grep -q "Installing full chain to:"; then
-        installWroteFiles=1
-    fi
-
-    if [[ -f "/root/cert/${domain}/privkey.pem" && -f "/root/cert/${domain}/fullchain.pem" && (${installRc} -eq 0 || ${installWroteFiles} -eq 1) ]]; then
-        LOGI "Installing certificate succeeded, enabling auto renew..."
-    else
-        LOGE "Installing certificate failed, exiting."
-        if [[ ${cert_exists} -eq 0 ]]; then
-            rm -rf ~/.acme.sh/${domain}
-        fi
-        exit 1
-    fi
-
-    # enable auto-renew
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade
-    if [ $? -ne 0 ]; then
-        LOGE "Auto renew failed, certificate details:"
-        ls -lah cert/*
-        chmod 600 $certPath/privkey.pem
-        chmod 644 $certPath/fullchain.pem
-        exit 1
-    else
-        LOGI "Auto renew succeeded, certificate details:"
-        ls -lah cert/*
-        chmod 600 $certPath/privkey.pem
-        chmod 644 $certPath/fullchain.pem
-    fi
+    LOGI "Installing the certificate for $domain (up to 60 seconds)..."
+    XUI_INSTALLING_CERT=1 panel_timeout 60 ~/.acme.sh/acme.sh --installcert -d "$domain" \
+        --key-file "$certPath/privkey.pem" --fullchain-file "$certPath/fullchain.pem" \
+        --reloadcmd "$reloadCmd" </dev/null || {
+        LOGE "ACME install or reload hook failed or timed out. Existing panel settings were retained."
+        return 1
+    }
+    [[ -s "$certPath/privkey.pem" && -s "$certPath/fullchain.pem" ]] || return 1
+    chmod 600 "$certPath/privkey.pem"
+    chmod 644 "$certPath/fullchain.pem"
+    ensure_acme_cron
+    LOGI "Certificate installed. Check the renewal log for later runs."
 
     # Prompt user to set panel paths after successful certificate installation
-    read -rp "Would you like to set this certificate for the panel? (y/n): " setPanel
+    read -rp "Apply certificate to the panel now? [y/N] " setPanel
     if [[ "$setPanel" == "y" || "$setPanel" == "Y" ]]; then
         local webCertFile="/root/cert/${domain}/fullchain.pem"
         local webKeyFile="/root/cert/${domain}/privkey.pem"
 
         if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
-            ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+            apply_panel_certificate "$webCertFile" "$webKeyFile" || return 1
             LOGI "Panel paths set for domain: $domain"
             LOGI "  - Certificate File: $webCertFile"
             LOGI "  - Private Key File: $webKeyFile"
             echo -e "${green}Access URL: https://${domain}:${existing_port}${existing_webBasePath}${plain}"
-            restart
         else
             LOGE "Error: Certificate or private key file not found for domain: $domain."
         fi
@@ -2012,8 +1937,10 @@ ssl_cert_issue() {
 }
 
 ssl_cert_issue_CF() {
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
+    local panel_settings existing_webBasePath existing_port
+    panel_settings=$(panel_timeout 12 "$xui_folder/x-ui" setting -show true) || { LOGE "Reading panel settings failed or timed out"; return 1; }
+    existing_webBasePath=$(awk '/^webBasePath:/ {print $2;exit}' <<< "$panel_settings")
+    existing_port=$(awk '/^port:/ {print $2;exit}' <<< "$panel_settings")
     LOGI "****** Instructions for Use ******"
     LOGI "Follow the steps below to complete the process:"
     LOGI "1. Cloudflare Registered E-mail."
@@ -2053,7 +1980,7 @@ ssl_cert_issue_CF() {
         LOGD "Your registered email address is: ${CF_AccountEmail}"
 
         # Set the default CA to Let's Encrypt
-        ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force
+        panel_timeout 30 ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force
         if [ $? -ne 0 ]; then
             LOGE "Default CA, Let'sEncrypt fail, script exiting..."
             exit 1
@@ -2063,7 +1990,7 @@ ssl_cert_issue_CF() {
         export CF_Email="${CF_AccountEmail}"
 
         # Issue the certificate using Cloudflare DNS
-        ~/.acme.sh/acme.sh --issue --dns dns_cf -d ${CF_Domain} -d *.${CF_Domain} --log
+        panel_timeout 300 ~/.acme.sh/acme.sh --issue --dns dns_cf -d ${CF_Domain} -d "*.${CF_Domain}" --log
         if [ $? -ne 0 ]; then
             LOGE "Certificate issuance failed, script exiting..."
             exit 1
@@ -2107,7 +2034,7 @@ ssl_cert_issue_CF() {
                     ;;
             esac
         fi
-        ~/.acme.sh/acme.sh --installcert -d ${CF_Domain} -d *.${CF_Domain} \
+        panel_timeout 60 ~/.acme.sh/acme.sh --installcert -d ${CF_Domain} -d "*.${CF_Domain}" \
             --key-file ${certPath}/privkey.pem \
             --fullchain-file ${certPath}/fullchain.pem --reloadcmd "${reloadCmd}"
 
@@ -2119,7 +2046,7 @@ ssl_cert_issue_CF() {
         fi
 
         # Enable auto-update
-        ~/.acme.sh/acme.sh --upgrade --auto-upgrade
+        panel_timeout 35 ~/.acme.sh/acme.sh --upgrade --auto-upgrade
         if [ $? -ne 0 ]; then
             LOGE "Auto update setup failed, script exiting..."
             exit 1
@@ -2131,18 +2058,17 @@ ssl_cert_issue_CF() {
         fi
 
         # Prompt user to set panel paths after successful certificate installation
-        read -rp "Would you like to set this certificate for the panel? (y/n): " setPanel
+        read -rp "Apply certificate to the panel now? [y/N] " setPanel
         if [[ "$setPanel" == "y" || "$setPanel" == "Y" ]]; then
             local webCertFile="${certPath}/fullchain.pem"
             local webKeyFile="${certPath}/privkey.pem"
 
             if [[ -f "$webCertFile" && -f "$webKeyFile" ]]; then
-                ${xui_folder}/x-ui cert -webCert "$webCertFile" -webCertKey "$webKeyFile"
+                apply_panel_certificate "$webCertFile" "$webKeyFile" || return 1
                 LOGI "Panel paths set for domain: $CF_Domain"
                 LOGI "  - Certificate File: $webCertFile"
                 LOGI "  - Private Key File: $webKeyFile"
                 echo -e "${green}Access URL: https://${CF_Domain}:${existing_port}${existing_webBasePath}${plain}"
-                restart
             else
                 LOGE "Error: Certificate or private key file not found for domain: $CF_Domain."
             fi
@@ -2623,8 +2549,10 @@ SSH_port_forwarding() {
         fi
     done
 
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
+    local panel_settings existing_webBasePath existing_port
+    panel_settings=$(panel_timeout 12 "$xui_folder/x-ui" setting -show true) || { LOGE "Reading panel settings failed or timed out"; return 1; }
+    existing_webBasePath=$(awk '/^webBasePath:/ {print $2;exit}' <<< "$panel_settings")
+    existing_port=$(awk '/^port:/ {print $2;exit}' <<< "$panel_settings")
     local existing_listenIP=$(${xui_folder}/x-ui setting -getListen true | grep -Eo 'listenIP: .+' | awk '{print $2}')
     local existing_cert=$(${xui_folder}/x-ui setting -getCert true | grep -Eo 'cert: .+' | awk '{print $2}')
     local existing_key=$(${xui_folder}/x-ui setting -getCert true | grep -Eo 'key: .+' | awk '{print $2}')

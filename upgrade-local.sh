@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the extracted Linux release on a standard 4x-ui v1.2.0 systemd host.
+# Run from the extracted Linux release on a standard 4x-ui v1.2.0 or v1.2.1 systemd host.
 set -euo pipefail
 umask 077
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -9,39 +9,58 @@ src=$(cd -- "$(dirname -- "$0")" && pwd -P)/x-ui
 app=/usr/local/x-ui/x-ui
 db=/etc/x-ui
 unit=x-ui.service
+menu=/usr/bin/x-ui
+bundled=/usr/local/x-ui/x-ui.sh
+new_menu="$(dirname -- "$src")/x-ui.sh"
+[[ -f "$new_menu" && -f "$menu" && ! -L "$menu" && -f "$bundled" && ! -L "$bundled" ]] || die 'Expected standard CLI files.'
+bash -n "$new_menu"
+require_service() { timeout -k 3 22 systemctl "$@"; }
 [[ -x "$src" && -f "$app" && ! -L "$app" && -s "$db/x-ui.db" ]] || die 'Expected a separate extracted release and standard installation.'
 [[ ! "$src" -ef "$app" ]] || die 'Extract the release into a separate temporary directory.'
-systemctl is-active --quiet "$unit" || die 'The existing panel must be running.'
-pid=$(systemctl show "$unit" -p MainPID --value)
+require_service is-active --quiet "$unit" || die 'The existing panel must be running.'
+pid=$(require_service show "$unit" -p MainPID --value)
 [[ "$pid" =~ ^[1-9][0-9]*$ && "/proc/$pid/exe" -ef "$app" ]] || die 'Unexpected running executable.'
 folder=$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^XUI_DB_FOLDER=//p')
 [[ -z "$folder" || "$folder" -ef "$db" ]] || die 'Custom database directory detected. Use a manual upgrade.'
-[[ $("$src" -v) == 1.2.1 ]] || die 'Expected release 1.2.1.'
+[[ $("$src" -v) == 1.2.2 ]] || die 'Expected release 1.2.2.'
 previous=$("$app" -v)
-[[ "$previous" == 1.2.0 ]] || die "Expected v1.2.0, found $previous. No files changed."
-backup=$(mktemp -d /root/4x-ui-before-1.2.1.XXXXXXXX)
+[[ "$previous" == 1.2.0 || "$previous" == 1.2.1 ]] || die "Expected v1.2.0 or v1.2.1, found $previous. No files changed."
+backup=$(mktemp -d /root/4x-ui-before-1.2.2.XXXXXXXX)
 echo "Keeping backup in $backup"
 cp -p -- "$app" "$backup/x-ui"
+cp -p -- "$menu" "$backup/menu"
+cp -p -- "$bundled" "$backup/x-ui.sh"
 stage=$(mktemp /usr/local/x-ui/.panel-update.XXXXXXXX)
+changed=0
 stopped=0
 cleanup() {
+    if (( changed )); then
+        echo "Restoring previous executable and menu from $backup"
+        install -m 0755 -- "$backup/x-ui" "$stage" && mv -f -- "$stage" "$app" || echo "Restore $backup/x-ui manually" >&2
+        install -m 0755 -- "$backup/menu" "$menu" || echo "Restore $menu manually" >&2
+        install -m 0755 -- "$backup/x-ui.sh" "$bundled" || echo "Restore $bundled manually" >&2
+    fi
     rm -f -- "$stage"
-    if (( stopped )); then systemctl start "$unit" || echo 'Check x-ui.service manually.' >&2; fi
+    if (( stopped )); then require_service start "$unit" || echo 'Check x-ui.service manually.' >&2; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 install -m 0755 -- "$src" "$stage"
-systemctl stop "$unit"
+echo "Stopping x-ui and backing up the database..."
 stopped=1
+require_service stop "$unit"
 cp -a -- "$db" "$backup/etc-x-ui"
+changed=1
+install -m 0755 -- "$new_menu" "$menu"
+install -m 0755 -- "$new_menu" "$bundled"
+echo "Starting v1.2.2 and checking service status..."
 mv -f -- "$stage" "$app"
-if systemctl start "$unit" && sleep 5 && systemctl is-active --quiet "$unit"; then
+if require_service start "$unit" && sleep 5 && require_service is-active --quiet "$unit"; then
+    changed=0
     stopped=0
-    echo "Panel v1.2.1 is running. Reload your panel and check Xray and SSH."
+    echo "Panel v1.2.2 is running. Reload your panel and check Xray and SSH."
 else
     echo 'Panel startup failed. Restoring the old executable. The database backup is kept separately.' >&2
-    systemctl stop "$unit"
-    install -m 0755 -- "$backup/x-ui" "$stage"
-    mv -f -- "$stage" "$app"
+    require_service stop "$unit"
     exit 1
 fi

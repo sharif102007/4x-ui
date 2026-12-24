@@ -173,3 +173,21 @@ func TestSSHCountersAndExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestCertificateTransaction(t *testing.T) {
+	testDB(t)
+	db := database.GetDB()
+	s := new(SettingService)
+	must(t, s.SetCertificatePair("old-cert", "old-key"))
+	must(t, db.Exec("CREATE TRIGGER fail_key BEFORE UPDATE ON settings WHEN NEW.key='webKeyFile' BEGIN SELECT RAISE(ABORT,'forced'); END").Error)
+	if s.SetCertificatePair("new-cert", "new-key") == nil {
+		t.Fatal("missing database failure")
+	}
+	cert, err := s.GetCertFile()
+	must(t, err)
+	key, err := s.GetKeyFile()
+	must(t, err)
+	if cert != "old-cert" || key != "old-key" {
+		t.Fatal("partial certificate update")
+	}
+}

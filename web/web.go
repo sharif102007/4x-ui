@@ -2,8 +2,8 @@ package web
 
 import (
 	"context"
-	"crypto/tls"
 	"embed"
+	"fmt"
 	"html/template"
 	"io"
 	"io/fs"
@@ -17,7 +17,6 @@ import (
 	"github.com/sharif102007/4x-ui/v2/config"
 	"github.com/sharif102007/4x-ui/v2/database"
 	"github.com/sharif102007/4x-ui/v2/logger"
-	"github.com/sharif102007/4x-ui/v2/util/common"
 	"github.com/sharif102007/4x-ui/v2/web/controller"
 	"github.com/sharif102007/4x-ui/v2/web/job"
 	"github.com/sharif102007/4x-ui/v2/web/locale"
@@ -81,7 +80,7 @@ func (f *wrapAssetsFileInfo) ModTime() time.Time {
 
 type Server struct {
 	httpServer *http.Server
-	listener   net.Listener
+	listener   *network.PanelListener
 
 	index  *controller.IndexController
 	server *controller.ServerController
@@ -365,26 +364,21 @@ func (s *Server) Start() (err error) {
 	if err != nil {
 		return err
 	}
+	s.listener = &network.PanelListener{Listener: listener}
 	if certFile != "" || keyFile != "" {
-		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-		if err == nil {
-			c := &tls.Config{
-				Certificates: []tls.Certificate{cert},
-			}
-			listener = network.NewAutoHttpsListener(listener)
-			listener = tls.NewListener(listener, c)
-			logger.Info("Web server running HTTPS on", listener.Addr())
-		} else {
-			logger.Error("Error loading certificates:", err)
-			logger.Info("Web server running HTTP on", listener.Addr())
+		if err := s.listener.LoadPair(certFile, keyFile); err != nil {
+			_ = listener.Close()
+			return err
 		}
+		logger.Info("Web server running HTTPS on", listener.Addr())
 	} else {
 		logger.Info("Web server running HTTP on", listener.Addr())
 	}
-	s.listener = listener
+	listener = s.listener
 
 	s.httpServer = &http.Server{
-		Handler: engine,
+		Handler:           network.TrackRequests(engine),
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 
 	go func() {
@@ -402,31 +396,50 @@ func (s *Server) Start() (err error) {
 	return nil
 }
 
+func (s *Server) ReloadPanelCertificate() error {
+	if !database.RestoreGate.TryRLock() {
+		return fmt.Errorf("database restore in progress")
+	}
+	defer database.RestoreGate.RUnlock()
+	cert, err := s.settingService.GetCertFile()
+	if err != nil {
+		return err
+	}
+	key, err := s.settingService.GetKeyFile()
+	if err != nil {
+		return err
+	}
+	if err := s.listener.LoadPair(cert, key); err != nil {
+		return err
+	}
+	s.httpServer.SetKeepAlivesEnabled(false)
+	s.httpServer.SetKeepAlivesEnabled(true)
+	return nil
+}
+
 func (s *Server) Stop() error {
 	s.cancel()
+	var jobs context.Context
 	if s.cron != nil {
-		done := s.cron.Stop()
+		jobs = s.cron.Stop()
+	}
+	httpDone := make(chan error, 1)
+	go func() { httpDone <- network.DrainHTTP(s.httpServer) }()
+	if jobs != nil {
 		select {
-		case <-done.Done():
-		case <-time.After(5 * time.Second):
+		case <-jobs.Done():
+		case <-time.After(3 * time.Second):
+			logger.Warning("Background jobs still draining on shutdown")
 		}
 	}
 	s.sshService.StopRuntime()
-	s.xrayService.StopXray()
+	if err := s.xrayService.StopXray(); err != nil {
+		logger.Warning("Stopping Xray: ", err)
+	}
 	if s.tgbotService.IsRunning() {
 		s.tgbotService.Stop()
 	}
-	var err1 error
-	var err2 error
-	if s.httpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err1 = s.httpServer.Shutdown(ctx)
-	}
-	if s.listener != nil {
-		err2 = s.listener.Close()
-	}
-	return common.Combine(err1, err2)
+	return <-httpDone
 }
 
 func (s *Server) GetCtx() context.Context {

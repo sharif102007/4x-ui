@@ -184,7 +184,7 @@ safe_remove_cert_dir() {
 install_acme() {
     echo -e "${green}Installing acme.sh for SSL certificate management...${plain}"
     cd ~ || return 1
-    curl -s https://get.acme.sh | sh > /dev/null 2>&1
+    curl -fsSL --connect-timeout 8 --max-time 35 https://get.acme.sh | run_with_timeout 90 sh > /dev/null 2>&1
     if [ $? -ne 0 ]; then
         echo -e "${red}Failed to install acme.sh${plain}"
         return 1
@@ -219,8 +219,8 @@ setup_ssl_certificate() {
     echo -e "${green}Issuing SSL certificate for ${domain}...${plain}"
     echo -e "${yellow}Note: Port 80 must be open and accessible from the internet${plain}"
 
-    ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force > /dev/null 2>&1
-    ~/.acme.sh/acme.sh --issue -d ${domain} --standalone --httpport 80
+    run_with_timeout 30 ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force > /dev/null 2>&1
+    run_with_timeout 300 ~/.acme.sh/acme.sh --issue -d ${domain} --standalone --httpport 80
 
     if [ $? -ne 0 ]; then
         echo -e "${yellow}Failed to issue certificate for ${domain}${plain}"
@@ -231,7 +231,7 @@ setup_ssl_certificate() {
     fi
 
     # Install certificate
-    ~/.acme.sh/acme.sh --installcert -d ${domain} \
+    run_with_timeout 60 ~/.acme.sh/acme.sh --installcert -d ${domain} \
         --key-file /root/cert/${domain}/privkey.pem \
         --fullchain-file /root/cert/${domain}/fullchain.pem \
         --reloadcmd "systemctl restart x-ui" > /dev/null 2>&1
@@ -242,7 +242,7 @@ setup_ssl_certificate() {
     fi
 
     # Enable auto-renew
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade > /dev/null 2>&1
+    run_with_timeout 35 ~/.acme.sh/acme.sh --upgrade --auto-upgrade > /dev/null 2>&1
     chmod 600 $certPath/privkey.pem 2> /dev/null
     chmod 644 $certPath/fullchain.pem 2> /dev/null
 
@@ -343,9 +343,9 @@ setup_ip_certificate() {
 
     # Issue certificate with shortlived profile
     echo -e "${green}Issuing IP certificate for ${ipv4}...${plain}"
-    ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force > /dev/null 2>&1
+    run_with_timeout 30 ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force > /dev/null 2>&1
 
-    ~/.acme.sh/acme.sh --issue \
+    run_with_timeout 300 ~/.acme.sh/acme.sh --issue \
         ${domain_args} \
         --standalone \
         --server letsencrypt \
@@ -368,7 +368,7 @@ setup_ip_certificate() {
     # Install certificate
     # Note: acme.sh may report "Reload error" and exit non-zero if reloadcmd fails,
     # but the cert files are still installed. We check for files instead of exit code.
-    ~/.acme.sh/acme.sh --installcert -d ${ipv4} \
+    run_with_timeout 60 ~/.acme.sh/acme.sh --installcert -d ${ipv4} \
         --key-file "${certDir}/privkey.pem" \
         --fullchain-file "${certDir}/fullchain.pem" \
         --reloadcmd "${reloadCmd}" 2>&1 || true
@@ -386,7 +386,7 @@ setup_ip_certificate() {
     echo -e "${green}Certificate files installed successfully${plain}"
 
     # Enable auto-upgrade for acme.sh (ensures cron job runs)
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade > /dev/null 2>&1
+    run_with_timeout 35 ~/.acme.sh/acme.sh --upgrade --auto-upgrade > /dev/null 2>&1
 
     chmod 600 ${certDir}/privkey.pem 2> /dev/null
     chmod 644 ${certDir}/fullchain.pem 2> /dev/null
@@ -418,7 +418,7 @@ ssl_cert_issue() {
     if ! command -v ~/.acme.sh/acme.sh &> /dev/null; then
         echo "acme.sh could not be found. Installing now..."
         cd ~ || return 1
-        curl -s https://get.acme.sh | sh
+        curl -fsSL --connect-timeout 8 --max-time 35 https://get.acme.sh | run_with_timeout 90 sh
         if [ $? -ne 0 ]; then
             echo -e "${red}Failed to install acme.sh${plain}"
             return 1
@@ -430,7 +430,7 @@ ssl_cert_issue() {
     # get the domain here, and we need to verify it
     local domain=""
     while true; do
-        read -rp "Please enter your domain name: " domain
+        read -rp "Please enter your domain name: " domain || return 1
         domain="${domain// /}" # Trim whitespace
 
         if [[ -z "$domain" ]]; then
@@ -482,7 +482,7 @@ ssl_cert_issue() {
 
     # Stop panel temporarily
     echo -e "${yellow}Stopping panel temporarily...${plain}"
-    systemctl stop x-ui 2> /dev/null || rc-service x-ui stop 2> /dev/null
+    run_with_timeout 20 systemctl stop x-ui 2> /dev/null || run_with_timeout 20 rc-service x-ui stop 2> /dev/null
 
     if [[ ${cert_exists} -eq 0 ]]; then
         # issue the certificate
@@ -491,7 +491,7 @@ ssl_cert_issue() {
         if [ $? -ne 0 ]; then
             echo -e "${red}Issuing certificate failed, please check logs.${plain}"
             rm -rf ~/.acme.sh/${domain}
-            systemctl start x-ui 2> /dev/null || rc-service x-ui start 2> /dev/null
+            run_with_timeout 20 systemctl start x-ui 2> /dev/null || run_with_timeout 20 rc-service x-ui start 2> /dev/null
             return 1
         else
             echo -e "${green}Issuing certificate succeeded, installing certificates...${plain}"
@@ -504,7 +504,7 @@ ssl_cert_issue() {
     reloadCmd="systemctl restart x-ui || rc-service x-ui restart"
     echo -e "${green}Default --reloadcmd for ACME is: ${yellow}systemctl restart x-ui || rc-service x-ui restart${plain}"
     echo -e "${green}This command will run on every certificate issue and renew.${plain}"
-    read -rp "Would you like to modify --reloadcmd for ACME? (y/n): " setReloadcmd
+    read -r -t 10 -p "Customize ACME reload command? [y/N, default in 10s] " setReloadcmd || echo
     if [[ "$setReloadcmd" == "y" || "$setReloadcmd" == "Y" ]]; then
         echo -e "\n${green}\t1.${plain} Preset: systemctl reload nginx ; systemctl restart x-ui"
         echo -e "${green}\t2.${plain} Input your own command"
@@ -527,31 +527,17 @@ ssl_cert_issue() {
     fi
 
     # install the certificate
-    local installOutput=""
-    installOutput=$(~/.acme.sh/acme.sh --installcert -d ${domain} \
-        --key-file /root/cert/${domain}/privkey.pem \
-        --fullchain-file /root/cert/${domain}/fullchain.pem --reloadcmd "${reloadCmd}" 2>&1)
-    local installRc=$?
-    echo "${installOutput}"
-
-    local installWroteFiles=0
-    if echo "${installOutput}" | grep -q "Installing key to:" && echo "${installOutput}" | grep -q "Installing full chain to:"; then
-        installWroteFiles=1
-    fi
-
-    if [[ -f "/root/cert/${domain}/privkey.pem" && -f "/root/cert/${domain}/fullchain.pem" && (${installRc} -eq 0 || ${installWroteFiles} -eq 1) ]]; then
-        echo -e "${green}Installing certificate succeeded, enabling auto renew...${plain}"
-    else
-        echo -e "${red}Installing certificate failed, exiting.${plain}"
-        if [[ ${cert_exists} -eq 0 ]]; then
-            rm -rf ~/.acme.sh/${domain}
-        fi
-        systemctl start x-ui 2> /dev/null || rc-service x-ui start 2> /dev/null
+    echo "Installing certificate and running the reload hook (up to 60 seconds)..."
+    if ! run_with_timeout 60 ~/.acme.sh/acme.sh --installcert -d "$domain" \
+        --key-file "$certPath/privkey.pem" --fullchain-file "$certPath/fullchain.pem" \
+        --reloadcmd "$reloadCmd" </dev/null || [[ ! -s "$certPath/privkey.pem" || ! -s "$certPath/fullchain.pem" ]]; then
+        echo "Failed to install the certificate or run its reload hook."
+        run_with_timeout 20 systemctl start x-ui 2>/dev/null || run_with_timeout 20 rc-service x-ui start
         return 1
     fi
 
     # enable auto-renew
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade
+    run_with_timeout 35 ~/.acme.sh/acme.sh --upgrade --auto-upgrade
     if [ $? -ne 0 ]; then
         echo -e "${yellow}Auto renew setup had issues, certificate details:${plain}"
         ls -lah /root/cert/${domain}/
@@ -565,7 +551,7 @@ ssl_cert_issue() {
     fi
 
     # Restart panel
-    systemctl start x-ui 2> /dev/null || rc-service x-ui start 2> /dev/null
+    run_with_timeout 20 systemctl start x-ui 2> /dev/null || run_with_timeout 20 rc-service x-ui start 2> /dev/null
 
     # Prompt user to set panel paths after successful certificate installation
     read -rp "Would you like to set this certificate for the panel? (y/n): " setPanel
@@ -581,7 +567,7 @@ ssl_cert_issue() {
             echo ""
             echo -e "${green}Access URL: https://${domain}:${existing_port}/${existing_webBasePath}${plain}"
             echo -e "${yellow}Panel will restart to apply SSL certificate...${plain}"
-            systemctl restart x-ui 2> /dev/null || rc-service x-ui restart 2> /dev/null
+            run_with_timeout 20 systemctl restart x-ui 2> /dev/null || run_with_timeout 20 rc-service x-ui restart 2> /dev/null
         else
             echo -e "${red}Error: Certificate or private key file not found for domain: $domain.${plain}"
         fi
@@ -646,9 +632,9 @@ prompt_and_setup_ssl() {
 
             # Stop panel if running (port 80 needed)
             if [[ $release == "alpine" ]]; then
-                rc-service x-ui stop > /dev/null 2>&1
+                run_with_timeout 20 rc-service x-ui stop > /dev/null 2>&1
             else
-                systemctl stop x-ui > /dev/null 2>&1
+                run_with_timeout 20 systemctl stop x-ui > /dev/null 2>&1
             fi
 
             setup_ip_certificate "${server_ip}" "${ipv6_addr}"
@@ -662,9 +648,9 @@ prompt_and_setup_ssl() {
 
             # Restart panel after SSL is configured (restart applies new cert settings)
             if [[ $release == "alpine" ]]; then
-                rc-service x-ui restart > /dev/null 2>&1
+                run_with_timeout 20 rc-service x-ui restart > /dev/null 2>&1
             else
-                systemctl restart x-ui > /dev/null 2>&1
+                run_with_timeout 20 systemctl restart x-ui > /dev/null 2>&1
             fi
 
             ;;
@@ -726,7 +712,7 @@ prompt_and_setup_ssl() {
             echo -e "${green}✓ Custom certificate paths applied.${plain}"
             echo -e "${yellow}Note: You are responsible for renewing these files externally.${plain}"
 
-            systemctl restart x-ui > /dev/null 2>&1 || rc-service x-ui restart > /dev/null 2>&1
+            run_with_timeout 20 systemctl restart x-ui > /dev/null 2>&1 || run_with_timeout 20 rc-service x-ui restart > /dev/null 2>&1
             ;;
         *)
             echo -e "${red}Invalid option. Skipping SSL setup.${plain}"
@@ -759,7 +745,7 @@ run_with_timeout() {
     local secs="$1"
     shift
     if command -v timeout > /dev/null 2>&1; then
-        timeout "${secs}" "$@"
+        timeout -k 3 "${secs}" "$@"
     else
         "$@"
     fi
@@ -767,7 +753,7 @@ run_with_timeout() {
 
 ensure_panel_running() {
     if command -v systemctl > /dev/null 2>&1; then
-        systemctl is-active --quiet x-ui 2> /dev/null || systemctl start x-ui > /dev/null 2>&1 || true
+        run_with_timeout 4 systemctl is-active --quiet x-ui 2> /dev/null || run_with_timeout 20 systemctl start x-ui > /dev/null 2>&1 || true
     else
         rc-service x-ui status > /dev/null 2>&1 || rc-service x-ui start > /dev/null 2>&1 || true
     fi
@@ -823,9 +809,9 @@ reissue_cert_unattended() {
         elif [[ "${holder}" == *x-ui* || "${holder}" == *sshd* || "${holder}" == *stunnel* ]]; then
             echo -e "${yellow}  Port 80 held by the panel; pausing it for the challenge${plain}"
             if command -v systemctl > /dev/null 2>&1; then
-                systemctl stop x-ui > /dev/null 2>&1 || true
+                run_with_timeout 20 systemctl stop x-ui > /dev/null 2>&1 || true
             else
-                rc-service x-ui stop > /dev/null 2>&1 || true
+                run_with_timeout 20 rc-service x-ui stop > /dev/null 2>&1 || true
             fi
             sleep 2
             run_with_timeout 300 "${acme}" --issue -d "${domain}" --standalone --httpport 80 || true
@@ -925,9 +911,9 @@ repair_inbound_certificates() {
     if [[ ${repaired} -eq 1 ]]; then
         echo -e "${green}Restarting the panel so Xray picks up the new certificates...${plain}"
         if command -v systemctl > /dev/null 2>&1; then
-            systemctl restart x-ui > /dev/null 2>&1 || true
+            run_with_timeout 20 systemctl restart x-ui > /dev/null 2>&1 || true
         else
-            rc-service x-ui restart > /dev/null 2>&1 || true
+            run_with_timeout 20 rc-service x-ui restart > /dev/null 2>&1 || true
         fi
     fi
     if [[ ${failed} -eq 1 ]]; then
@@ -1064,7 +1050,7 @@ update_x-ui() {
         echo -e "${green}Stopping x-ui...${plain}"
         if [[ $release == "alpine" ]]; then
             if [ -f "/etc/init.d/x-ui" ]; then
-                rc-service x-ui stop > /dev/null 2>&1
+                run_with_timeout 20 rc-service x-ui stop > /dev/null 2>&1 || _fail "Panel stop failed or timed out. Keeping existing binaries."
                 rc-update del x-ui > /dev/null 2>&1
                 echo -e "${green}Removing old service unit version...${plain}"
                 rm -f /etc/init.d/x-ui > /dev/null 2>&1
@@ -1074,7 +1060,7 @@ update_x-ui() {
             fi
         else
             if [ -f "${xui_service}/x-ui.service" ]; then
-                systemctl stop x-ui > /dev/null 2>&1
+                run_with_timeout 20 systemctl stop x-ui > /dev/null 2>&1 || _fail "Panel stop failed or timed out. Keeping existing binaries."
                 systemctl disable x-ui > /dev/null 2>&1
                 echo -e "${green}Removing old systemd unit version...${plain}"
                 rm ${xui_service}/x-ui.service -f > /dev/null 2>&1

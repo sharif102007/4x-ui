@@ -13,7 +13,6 @@ import (
 
 	"github.com/sharif102007/4x-ui/v2/config"
 	"github.com/sharif102007/4x-ui/v2/logger"
-	"github.com/sharif102007/4x-ui/v2/util/common"
 	"github.com/sharif102007/4x-ui/v2/web/middleware"
 	"github.com/sharif102007/4x-ui/v2/web/network"
 	"github.com/sharif102007/4x-ui/v2/web/service"
@@ -30,7 +29,6 @@ var subPageFS embed.FS
 
 type Server struct {
 	httpServer *http.Server
-	listener   net.Listener
 
 	sub            *SUBController
 	settingService service.SettingService
@@ -197,10 +195,10 @@ func (s *Server) Start() (err error) {
 	} else {
 		logger.Info("Sub server running HTTP on", listener.Addr())
 	}
-	s.listener = listener
 
 	s.httpServer = &http.Server{
-		Handler: engine,
+		Handler:           network.TrackRequests(engine),
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 
 	go func() {
@@ -213,17 +211,7 @@ func (s *Server) Start() (err error) {
 func (s *Server) Stop() error {
 	s.cancel()
 
-	var err1 error
-	var err2 error
-	if s.httpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err1 = s.httpServer.Shutdown(ctx)
-	}
-	if s.listener != nil {
-		err2 = s.listener.Close()
-	}
-	return common.Combine(err1, err2)
+	return network.DrainHTTP(s.httpServer)
 }
 
 func (s *Server) GetCtx() context.Context {

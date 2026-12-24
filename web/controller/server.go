@@ -32,9 +32,7 @@ type ServerController struct {
 }
 
 func NewServerController(g *gin.RouterGroup) *ServerController {
-	a := &ServerController{
-		lastGetStatusTime: time.Now(),
-	}
+	a := &ServerController{}
 	a.initRouter(g)
 	a.startTask()
 	return a
@@ -58,31 +56,40 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
 
 func (a *ServerController) startTask() {
 	global.GetWebServer().GetCron().AddFunc("@every 2s", func() {
-		a.mu.Lock()
-		if a.refreshing || time.Since(a.lastGetStatusTime) > 3*time.Minute {
-			a.mu.Unlock()
-			return
-		}
-		a.refreshing = true
-		last := a.lastStatus
-		a.mu.Unlock()
-		status := a.serverService.GetStatus(last)
-		a.mu.Lock()
-		a.lastStatus = status
-		a.refreshing = false
-		a.mu.Unlock()
+		a.refreshStatus(false)
 	})
 }
-func (a *ServerController) status(c *gin.Context) {
+
+// Never hold the snapshot lock while reading system statistics.
+func (a *ServerController) refreshStatus(request bool) *service.Status {
 	a.mu.Lock()
-	a.lastGetStatusTime = time.Now()
-	status := a.lastStatus
+	last := a.lastStatus
+	if request {
+		a.lastGetStatusTime = time.Now()
+	}
+	if a.refreshing || time.Since(a.lastGetStatusTime) > 15*time.Second || (request && last != nil && time.Since(last.T) < 5*time.Second) {
+		a.mu.Unlock()
+		return last
+	}
+	a.refreshing = true
 	a.mu.Unlock()
-	jsonObj(c, status, nil)
+	defer func() { a.mu.Lock(); a.refreshing = false; a.mu.Unlock() }()
+	result := a.serverService.GetStatus(last)
+	a.mu.Lock()
+	a.lastStatus = result
+	a.mu.Unlock()
+	return result
+}
+
+func (a *ServerController) status(c *gin.Context) {
+	jsonObj(c, a.refreshStatus(true), nil)
 }
 
 func (a *ServerController) getXrayVersion(c *gin.Context) {
-	a.versionMu.Lock()
+	if !a.versionMu.TryLock() {
+		jsonMsg(c, "", fmt.Errorf("version lookup already running"))
+		return
+	}
 	defer a.versionMu.Unlock()
 	now := time.Now()
 	if now.Sub(a.lastGetVersionsTime) <= time.Minute {

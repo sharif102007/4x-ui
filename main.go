@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
@@ -66,24 +67,23 @@ func runWebServer() {
 		return
 	}
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 4)
 	// Trap shutdown signals
-	signal.Notify(sigCh, syscall.SIGHUP, syscall.SIGTERM)
+	signal.Notify(sigCh, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGUSR1)
 	for {
 		sig := <-sigCh
 
 		switch sig {
+		case syscall.SIGUSR1:
+			if err := server.ReloadPanelCertificate(); err != nil {
+				logger.Warning("Panel certificate reload failed, retaining current listener: ", err)
+			} else {
+				logger.Info("Reloaded panel certificate without restarting Xray")
+			}
 		case syscall.SIGHUP:
 			logger.Info("Received SIGHUP signal. Restarting servers...")
 
-			err := server.Stop()
-			if err != nil {
-				logger.Debug("Error stopping web server:", err)
-			}
-			err = subServer.Stop()
-			if err != nil {
-				logger.Debug("Error stopping sub server:", err)
-			}
+			stopServers(server, subServer)
 
 			server = web.NewServer()
 			global.SetWebServer(server)
@@ -104,11 +104,22 @@ func runWebServer() {
 			log.Println("Sub server restarted successfully.")
 
 		default:
-			server.Stop()
-			subServer.Stop()
+			stopServers(server, subServer)
 			log.Println("Shutting down servers.")
 			return
 		}
+	}
+}
+
+func stopServers(server *web.Server, subServer *sub.Server) {
+	// Stop both listeners together so their drain deadlines do not add up.
+	done := make(chan error, 1)
+	go func() { done <- subServer.Stop() }()
+	if err := server.Stop(); err != nil {
+		logger.Warning("Panel shutdown: ", err)
+	}
+	if err := <-done; err != nil {
+		logger.Warning("Subscription shutdown: ", err)
 	}
 }
 
@@ -278,31 +289,17 @@ func updateSetting(port int, username string, password string, webBasePath strin
 	}
 }
 
-func updateCert(publicKey string, privateKey string) {
-	err := database.InitDB(config.GetDBPath())
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-
-	if (privateKey != "" && publicKey != "") || (privateKey == "" && publicKey == "") {
-		settingService := service.SettingService{}
-		err = settingService.SetCertFile(publicKey)
-		if err != nil {
-			fmt.Println("set certificate public key failed:", err)
-		} else {
-			fmt.Println("set certificate public key success")
+func updateCert(publicKey string, privateKey string) error {
+	if publicKey != "" || privateKey != "" {
+		if _, err := tls.LoadX509KeyPair(publicKey, privateKey); err != nil {
+			return fmt.Errorf("invalid certificate or key: %w", err)
 		}
-
-		err = settingService.SetKeyFile(privateKey)
-		if err != nil {
-			fmt.Println("set certificate private key failed:", err)
-		} else {
-			fmt.Println("set certificate private key success")
-		}
-	} else {
-		fmt.Println("both public and private key should be entered.")
 	}
+	if err := database.InitDB(config.GetDBPath()); err != nil {
+		return err
+	}
+	defer database.CloseDB()
+	return new(service.SettingService).SetCertificatePair(publicKey, privateKey)
 }
 
 func GetCertificate(getCert bool) {
@@ -485,10 +482,12 @@ func main() {
 			return
 		}
 		if reset {
-			updateCert("", "")
-		} else {
-			updateCert(webCertFile, webKeyFile)
+			webCertFile, webKeyFile = "", ""
 		}
+		if err := updateCert(webCertFile, webKeyFile); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Panel certificate settings saved")
 	default:
 		fmt.Println("Invalid subcommands")
 		fmt.Println()
