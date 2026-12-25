@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sharif102007/4x-ui/v2/database"
@@ -384,15 +385,25 @@ func (s *SettingService) SetSecretStatus(value bool) error {
 	return s.setBool("secretEnable", value)
 }
 
+var secretInitMu sync.Mutex
+
+// Persist the generated default only when the row is absent. A value equal
+// to this process's default is normal for the entire first session.
 func (s *SettingService) GetSecret() ([]byte, error) {
-	secret, err := s.getString("secret")
-	if secret == defaultValueMap["secret"] {
-		err := s.saveSetting("secret", secret)
-		if err != nil {
-			logger.Warning("save secret failed:", err)
+	row, err := s.getSetting("secret")
+	if database.IsNotFound(err) {
+		secretInitMu.Lock()
+		defer secretInitMu.Unlock()
+		row, err = s.getSetting("secret")
+		if database.IsNotFound(err) {
+			row = &model.Setting{Key: "secret", Value: defaultValueMap["secret"]}
+			err = database.GetDB().Create(row).Error
 		}
 	}
-	return []byte(secret), err
+	if err != nil {
+		return nil, err
+	}
+	return []byte(row.Value), nil
 }
 
 func (s *SettingService) SetBasePath(basePath string) error {

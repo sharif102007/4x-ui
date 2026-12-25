@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -300,10 +301,9 @@ func (s *ServerService) GetStatus(lastStatus *Status) *Status {
 		status.Xray.ErrorMsg = s.xrayService.GetXrayResult()
 	}
 	status.Xray.Version = s.xrayService.GetXrayVersion()
-	var rtm runtime.MemStats
-	runtime.ReadMemStats(&rtm)
-
-	status.AppStats.Heap = rtm.HeapAlloc
+	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(samples)
+	status.AppStats.Heap = samples[0].Value.Uint64()
 	status.AppStats.Goroutines = runtime.NumGoroutine()
 	status.AppStats.Mem, status.AppStats.Threads = procUsage(os.Getpid())
 	p := currentProcess()

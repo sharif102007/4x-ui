@@ -45,24 +45,21 @@ type gatewaySpec struct {
 // Password encryption (AES-256-GCM, key derived from the panel secret)
 // ---------------------------------------------------------------------------
 
-func (s *SshManagerService) secretKey() ([]byte, error) {
+// Keep the cipher local to one operation so database restores cannot reuse a stale key.
+func (s *SshManagerService) passwordCipher() (cipher.AEAD, error) {
 	secret, err := s.settingService.GetSecret()
 	if err != nil {
 		return nil, err
 	}
-	return deriveKey(string(secret)), nil
+	block, err := aes.NewCipher(deriveKey(string(secret)))
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
 }
 
 func (s *SshManagerService) encryptPassword(plain string) (string, error) {
-	key, err := s.secretKey()
-	if err != nil {
-		return "", err
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := s.passwordCipher()
 	if err != nil {
 		return "", err
 	}
@@ -78,19 +75,18 @@ func (s *SshManagerService) decryptPassword(enc string) (string, error) {
 	if enc == "" {
 		return "", nil
 	}
-	key, err := s.secretKey()
+	gcm, err := s.passwordCipher()
 	if err != nil {
 		return "", err
+	}
+	return openSSHPassword(gcm, enc)
+}
+
+func openSSHPassword(gcm cipher.AEAD, enc string) (string, error) {
+	if enc == "" {
+		return "", nil
 	}
 	raw, err := base64.StdEncoding.DecodeString(enc)
-	if err != nil {
-		return "", err
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
 	if err != nil {
 		return "", err
 	}
@@ -479,9 +475,16 @@ func (s *SshManagerService) GetUsers() ([]model.SshUser, error) {
 	if err := database.GetDB().Order("id asc").Find(&list).Error; err != nil {
 		return nil, err
 	}
-	// Decrypt passwords for display (panel-admin only context).
+	// One secret lookup for the entire administrative list.
+	if len(list) == 0 {
+		return list, nil
+	}
+	gcm, err := s.passwordCipher()
+	if err != nil {
+		return nil, err
+	}
 	for i := range list {
-		if pw, err := s.decryptPassword(list[i].PasswordEnc); err == nil {
+		if pw, err := openSSHPassword(gcm, list[i].PasswordEnc); err == nil {
 			list[i].Password = pw
 		}
 	}
@@ -797,6 +800,14 @@ func (s *SshManagerService) ReconcileUsers(cleanOrphans bool) error {
 	// Preflight the complete restore before touching any account. This catches
 	// corrupt/foreign password ciphertext and username conflicts early, avoiding
 	// a half-applied restore where possible.
+	var gcm cipher.AEAD
+	if len(users) > 0 {
+		var err error
+		gcm, err = s.passwordCipher()
+		if err != nil {
+			return fmt.Errorf("restore SSH users: %w", err)
+		}
+	}
 	passwords := make(map[int]string, len(users))
 	wanted := make(map[string]struct{}, len(users))
 	for i := range users {
@@ -815,7 +826,7 @@ func (s *SshManagerService) ReconcileUsers(cleanOrphans bool) error {
 		if err := validateUserLimits(u); err != nil {
 			return fmt.Errorf("restore SSH user %q: %w", u.Username, err)
 		}
-		pw, err := s.decryptPassword(u.PasswordEnc)
+		pw, err := openSSHPassword(gcm, u.PasswordEnc)
 		if err != nil {
 			return fmt.Errorf("restore SSH user %q: decrypt password: %w", u.Username, err)
 		}

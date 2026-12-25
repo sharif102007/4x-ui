@@ -25,13 +25,13 @@ function LOGI() {
 
 # Port helpers: detect listener and owning process (best effort)
 is_port_in_use() {
-    local port="$1"
+    local port="$((10#$1))"
     if command -v ss > /dev/null 2>&1; then
-        ss -ltn 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {exit 0} END {exit 1}'
+        ss -ltn 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {busy=1} END {exit !busy}'
         return
     fi
     if command -v netstat > /dev/null 2>&1; then
-        netstat -lnt 2> /dev/null | awk -v p=":${port} " '$4 ~ p {exit 0} END {exit 1}'
+        netstat -lnt 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {busy=1} END {exit !busy}'
         return
     fi
     if command -v lsof > /dev/null 2>&1; then
@@ -122,7 +122,7 @@ apply_panel_certificate() {
     fi
     # Never signal another process, a stale pidfile or a pre-upgrade binary.
     if [[ "$pid" =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef "$bin" ]] &&
-        [[ $(panel_timeout 3 "$bin" -v) == 1.2.[234] ]] && kill -USR1 "$pid"; then
+        [[ $(panel_timeout 3 "$bin" -v) == 1.2.[2345] ]] && kill -USR1 "$pid"; then
         LOGI "Requested live panel TLS reload. Xray and SSH stay running."
         return 0
     fi

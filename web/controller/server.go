@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sharif102007/4x-ui/v2/web/global"
 	"github.com/sharif102007/4x-ui/v2/web/service"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 )
@@ -21,10 +21,8 @@ type ServerController struct {
 
 	serverService service.ServerService
 
-	mu                sync.Mutex
-	refreshing        bool
-	lastStatus        *service.Status
-	lastGetStatusTime time.Time
+	sampleMu   sync.Mutex
+	lastStatus atomic.Pointer[service.Status]
 
 	versionMu           sync.Mutex
 	lastVersions        []string
@@ -34,7 +32,7 @@ type ServerController struct {
 func NewServerController(g *gin.RouterGroup) *ServerController {
 	a := &ServerController{}
 	a.initRouter(g)
-	a.startTask()
+
 	return a
 }
 
@@ -54,35 +52,42 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
 	g.POST("/getNewX25519Cert", a.getNewX25519Cert)
 }
 
-func (a *ServerController) startTask() {
-	global.GetWebServer().GetCron().AddFunc("@every 2s", func() {
-		a.refreshStatus(false)
-	})
-}
-
-// Never hold the snapshot lock while reading system statistics.
-func (a *ServerController) refreshStatus(request bool) *service.Status {
-	a.mu.Lock()
-	last := a.lastStatus
-	if request {
-		a.lastGetStatusTime = time.Now()
-	}
-	if a.refreshing || time.Since(a.lastGetStatusTime) > 15*time.Second || (request && last != nil && time.Since(last.T) < 5*time.Second) {
-		a.mu.Unlock()
+// Status samples are immutable. The first request after idle gets a fresh
+// sample. During active polling, one refresh runs while readers use the last
+// complete sample. No cron job or timer remains running after the tab closes.
+func (a *ServerController) dashboardStatus() *service.Status {
+	last := a.lastStatus.Load()
+	if last != nil && time.Since(last.T) < 15*time.Second {
+		if time.Since(last.T) >= 4*time.Second && a.sampleMu.TryLock() {
+			if a.lastStatus.Load() == last {
+				go func() {
+					defer a.sampleMu.Unlock()
+					a.lastStatus.Store(a.serverService.GetStatus(last))
+				}()
+			} else {
+				a.sampleMu.Unlock()
+			}
+		}
 		return last
 	}
-	a.refreshing = true
-	a.mu.Unlock()
-	defer func() { a.mu.Lock(); a.refreshing = false; a.mu.Unlock() }()
-	result := a.serverService.GetStatus(last)
-	a.mu.Lock()
-	a.lastStatus = result
-	a.mu.Unlock()
-	return result
+	a.sampleMu.Lock()
+	defer a.sampleMu.Unlock()
+	last = a.lastStatus.Load()
+	if last == nil || time.Since(last.T) >= 15*time.Second {
+		last = a.serverService.GetStatus(last)
+		a.lastStatus.Store(last)
+	}
+	return last
+}
+
+func (a *ServerController) invalidateStatus() {
+	a.sampleMu.Lock()
+	a.lastStatus.Store(nil)
+	a.sampleMu.Unlock()
 }
 
 func (a *ServerController) status(c *gin.Context) {
-	jsonObj(c, a.refreshStatus(true), nil)
+	jsonObj(c, a.dashboardStatus(), nil)
 }
 
 func (a *ServerController) getXrayVersion(c *gin.Context) {
@@ -112,14 +117,13 @@ func (a *ServerController) getXrayVersion(c *gin.Context) {
 func (a *ServerController) installXray(c *gin.Context) {
 	version := c.Param("version")
 	err := a.serverService.UpdateXray(version)
+	a.invalidateStatus()
 	jsonMsg(c, I18nWeb(c, "install")+" xray", err)
 }
 
 func (a *ServerController) stopXrayService(c *gin.Context) {
-	a.mu.Lock()
-	a.lastGetStatusTime = time.Now()
-	a.mu.Unlock()
 	err := a.serverService.StopXrayService()
+	a.invalidateStatus()
 	if err != nil {
 		jsonMsg(c, "", err)
 		return
@@ -129,6 +133,7 @@ func (a *ServerController) stopXrayService(c *gin.Context) {
 
 func (a *ServerController) restartXrayService(c *gin.Context) {
 	err := a.serverService.RestartXrayService()
+	a.invalidateStatus()
 	if err != nil {
 		jsonMsg(c, "", err)
 		return

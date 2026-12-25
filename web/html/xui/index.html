@@ -535,6 +535,21 @@
                 this.spinning = spinning;
                 this.loadingTip = tip;
             },
+            async pollStatus() {
+                clearTimeout(this._statusTimer);
+                if (document.hidden || this._checkingStatus || this._isDestroyed) return;
+                this._checkingStatus = true;
+                try {
+                    await this.getStatus();
+                } catch (e) {
+                    console.error(e);
+                } finally {
+                    this._checkingStatus = false;
+                    if (!document.hidden && !this._isDestroyed) {
+                        this._statusTimer = setTimeout(this.pollStatus, 2000);
+                    }
+                }
+            },
             async getStatus() {
                 try {
                     const msg = await HttpUtil.post('/server/status');
@@ -651,18 +666,16 @@
                 fileInput.click();
             },
         },
-        async mounted() {
+        mounted() {
             if (window.location.protocol !== "https:") {
                 this.showAlert = true;
             }
-            while (true) {
-                try {
-                    await this.getStatus();
-                } catch (e) {
-                    console.error(e);
-                }
-                await PromiseUtil.sleep(2000);
-            }
+            document.addEventListener('visibilitychange', this.pollStatus);
+            this.pollStatus();
+        },
+        beforeDestroy() {
+            clearTimeout(this._statusTimer);
+            document.removeEventListener('visibilitychange', this.pollStatus);
         },
     });
 </script>

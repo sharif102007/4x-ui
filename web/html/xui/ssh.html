@@ -84,7 +84,7 @@
                 </div>
               </div>
 
-              <a-table class="ssh-desktop-table" :columns="inboundColumns"
+              <a-table v-if="!isMobile" class="ssh-desktop-table" :columns="inboundColumns"
                 :data-source="inbounds" row-key="id" :scroll="{x: 980}" :pagination="{pageSize: 10}">
                 <template slot="mode" slot-scope="text">
                   <a-tag :color="modeColor(text)">[[ modeLabel(text) ]]</a-tag>
@@ -108,9 +108,9 @@
                 </template>
               </a-table>
 
-              <div class="ssh-mobile-cards">
+              <div v-else class="ssh-mobile-cards">
                 <div v-if="!inbounds.length" class="ssh-empty">No SSH inbound found.</div>
-                <div v-for="rec in inbounds" :key="rec.id" class="ssh-item-card">
+                <div v-for="rec in visibleInbounds" :key="rec.id" class="ssh-item-card">
                   <div class="ssh-item-top">
                     <div class="ssh-item-title">[[ rec.name || 'SSH Inbound' ]]</div>
                     <a-tag :color="rec.enable ? 'green' : 'red'">[[ rec.enable ? 'active' : 'disabled' ]]</a-tag>
@@ -130,6 +130,8 @@
                     </a-popconfirm>
                   </div>
                 </div>
+                <a-pagination simple v-if="inbounds.length > 10" style="text-align:center;margin:16px 0"
+                  :current="inboundPage" :total="inbounds.length" :page-size="10" @change="changeInboundPage"></a-pagination>
               </div>
             </a-tab-pane>
 
@@ -143,7 +145,7 @@
                 </div>
               </div>
 
-              <a-table class="ssh-desktop-table" :columns="userColumns"
+              <a-table v-if="!isMobile" class="ssh-desktop-table" :columns="userColumns"
                 :data-source="users" row-key="id" :scroll="{x: 1100}" :pagination="{pageSize: 10}">
                 <template slot="status" slot-scope="_, rec">
                   <a-tag :color="rec.enable ? 'green' : 'red'">[[ rec.enable ? 'active' : 'disabled' ]]</a-tag>
@@ -164,8 +166,8 @@
                         <a-button slot="addonAfter" icon="copy" aria-label="Copy full SSH config" @click.stop="copyText(cfg.full)"></a-button>
                       </a-input>
                     </div>
-                    <a-button v-if="buildConfigs(rec).length > 1" size="small" @click.stop="copyAll(rec)">Copy all</a-button>
-                      <span v-if="!buildConfigs(rec).length" style="opacity:.65">[[ rec.password ? 'No active inbound' : 'Password unavailable' ]]</span>
+                    <a-button v-if="rec.password && enabledInbounds.length > 1" size="small" @click.stop="copyAll(rec)">Copy all</a-button>
+                      <span v-if="!rec.password || !enabledInbounds.length" style="opacity:.65">[[ rec.password ? 'No active inbound' : 'Password unavailable' ]]</span>
                   </div>
                 </template>
                 <template slot="createdAt" slot-scope="text">[[ fmtMs(text) ]]</template>
@@ -181,9 +183,9 @@
                 </template>
               </a-table>
 
-              <div class="ssh-mobile-cards">
+              <div v-else class="ssh-mobile-cards">
                 <div v-if="!users.length" class="ssh-empty">No SSH user found.</div>
-                <div v-for="rec in users" :key="rec.id" class="ssh-item-card">
+                <div v-for="rec in visibleUsers" :key="rec.id" class="ssh-item-card">
                   <div class="ssh-item-top">
                     <div class="ssh-item-title">[[ rec.username ]]</div>
                     <a-tag :color="rec.enable ? 'green' : 'red'">[[ rec.enable ? 'active' : 'disabled' ]]</a-tag>
@@ -200,8 +202,8 @@
                           <a-button slot="addonAfter" icon="copy" aria-label="Copy full SSH config" @click.stop="copyText(cfg.full)"></a-button>
                         </a-input>
                       </div>
-                      <a-button v-if="buildConfigs(rec).length > 1" size="small" @click.stop="copyAll(rec)">Copy all</a-button>
-                      <span v-if="!buildConfigs(rec).length" style="opacity:.65">[[ rec.password ? 'No active inbound' : 'Password unavailable' ]]</span>
+                      <a-button v-if="rec.password && enabledInbounds.length > 1" size="small" @click.stop="copyAll(rec)">Copy all</a-button>
+                      <span v-if="!rec.password || !enabledInbounds.length" style="opacity:.65">[[ rec.password ? 'No active inbound' : 'Password unavailable' ]]</span>
                     </div>
                   </div>
                   <div class="ssh-actions-grid">
@@ -213,6 +215,8 @@
                     </a-popconfirm>
                   </div>
                 </div>
+                <a-pagination simple v-if="users.length > 10" style="text-align:center;margin:16px 0"
+                  :current="userPage" :total="users.length" :page-size="10" @change="changeUserPage"></a-pagination>
               </div>
             </a-tab-pane>
 
@@ -282,6 +286,8 @@
         <a-switch v-model="inboundForm.udpRelayEnabled"></a-switch>
         <span style="margin-left:8px;opacity:.65;font-size:12px">UDP support for DarkTunnel / HTTP Custom · VPS setup is automatic</span>
       </a-form-item>
+      <a-alert v-if="inboundModal.loading && inboundForm.udpRelayEnabled" type="info"
+        message="Saving inbound and checking UDP relay. First-time setup can take a few minutes." show-icon></a-alert>
       <a-form-item label="UDP Relay Port" v-if="inboundForm.udpRelayEnabled">
         <a-input-number v-model="inboundForm.udpRelayPort" :min="1" :max="65535" style="width:100%"></a-input-number>
         <div style="opacity:.6;font-size:12px;margin-top:4px">Use 127.0.0.1:[[ inboundForm.udpRelayPort ]] as UDPGW through the SSH tunnel (default: 7300). 4x-ui auto-installs and manages the VPS relay service.</div>
@@ -376,6 +382,9 @@ new Vue({
     activeTab: 'inbounds',
     inbounds: [],
     users: [],
+    isMobile: window.matchMedia('(max-width: 768px)').matches,
+    userPage: 1,
+    inboundPage: 1,
     inboundModal: { visible: false, editing: false, loading: false },
     userModal:    { visible: false, editing: false, loading: false },
     inboundForm:  {},
@@ -403,20 +412,44 @@ new Vue({
       { title: 'Actions',  key: 'actions',   scopedSlots: { customRender: 'actions' } },
     ],
   },
+  computed: {
+    visibleUsers() { return this.users.slice((this.userPage - 1) * 10, this.userPage * 10); },
+    visibleInbounds() { return this.inbounds.slice((this.inboundPage - 1) * 10, this.inboundPage * 10); },
+    enabledInbounds() { return this.inbounds.filter(ib => ib.enable); },
+  },
+  beforeDestroy() {
+    window.removeEventListener('resize', this.syncLayout);
+  },
   async mounted() {
+    window.addEventListener('resize', this.syncLayout);
     await this.refreshAll();
   },
   methods: {
+    syncLayout() { this.isMobile = window.matchMedia('(max-width: 768px)').matches; },
+    changeUserPage(page) { this.userPage = page; this.scrollToList(); },
+    changeInboundPage(page) { this.inboundPage = page; this.scrollToList(); },
+    scrollToList() {
+      this.$nextTick(() => {
+        const nav = document.querySelector('.ssh-nav-actions');
+        if (nav) nav.scrollIntoView({ block: 'start' });
+      });
+    },
     async refreshAll() {
       await Promise.all([this.loadInbounds(), this.loadUsers()]);
     },
     async loadInbounds() {
       const msg = await HttpUtil.get('/panel/api/ssh/inbounds');
-      if (msg.success) this.inbounds = msg.obj || [];
+      if (msg.success) {
+        this.inbounds = msg.obj || [];
+        this.inboundPage = Math.min(this.inboundPage, Math.ceil(this.inbounds.length / 10) || 1);
+      }
     },
     async loadUsers() {
       const msg = await HttpUtil.get('/panel/api/ssh/users');
-      if (msg.success) this.users = msg.obj || [];
+      if (msg.success) {
+        this.users = msg.obj || [];
+        this.userPage = Math.min(this.userPage, Math.ceil(this.users.length / 10) || 1);
+      }
     },
     modeLabel(m) {
       return { normal_ssh: 'Normal', ssh_payload_only: 'Payload Only', ssh_tls_sni: 'TLS/SNI', ssh_tls_payload: 'TLS+Payload' }[m] || m;
@@ -442,8 +475,7 @@ new Vue({
     },
     buildConfigs(user) {
       if (!user.password) return [];
-      return this.inbounds
-        .filter(ib => ib.enable)
+      return this.enabledInbounds
         .map(ib => ({
           id: ib.id,
           full:  (ib.host || location.hostname) + ':' + ib.listenPort + '@' + user.username + ':' + user.password,
@@ -507,8 +539,12 @@ new Vue({
       const url = this.inboundModal.editing
         ? '/panel/api/ssh/inbounds/update/' + this.inboundForm.id
         : '/panel/api/ssh/inbounds/add';
-      const msg = await HttpUtil.post(url, this.inboundForm);
-      this.inboundModal.loading = false;
+      let msg;
+      try {
+        msg = await HttpUtil.post(url, this.inboundForm);
+      } finally {
+        this.inboundModal.loading = false;
+      }
       if (msg.success) { this.inboundModal.visible = false; await this.refreshAll(); }
     },
     async toggleInbound(rec, enable) {
@@ -556,8 +592,12 @@ new Vue({
       const url = this.userModal.editing
         ? '/panel/api/ssh/users/update/' + this.userForm.id
         : '/panel/api/ssh/users/add';
-      const msg = await HttpUtil.post(url, data);
-      this.userModal.loading = false;
+      let msg;
+      try {
+        msg = await HttpUtil.post(url, data);
+      } finally {
+        this.userModal.loading = false;
+      }
       if (msg.success) { this.userModal.visible = false; await this.refreshAll(); }
     },
     async resetTraffic() {

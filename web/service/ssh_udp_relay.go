@@ -1,8 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -11,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sharif102007/4x-ui/v2/logger"
@@ -68,6 +73,17 @@ func runUdpSetup(timeout time.Duration, name string, args ...string) (string, er
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	// Package helpers can leave stdout/stderr open in descendants. Signal
+	// only this setup command's own process group and bound the pipe drain.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = 400 * time.Millisecond
 	cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
@@ -380,30 +396,81 @@ func writeUdpgwState(ports map[int]struct{}) error {
 	return os.WriteFile(udpgwStatePath, []byte(strings.Join(parts, "\n")+"\n"), 0o600)
 }
 
-func udpgwListenerHealthy(port int) bool {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+// Probe only during reconciliation, never per user or on a periodic timer.
+// A TCP accept alone cannot distinguish BadVPN from another local service.
+// Request a loopback datagram, then send a different reply through the relay.
+func probeUdpgw(port int, deadline time.Time) error {
+	loop := net.IPv4(127, 0, 0, 1)
+	tcp, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Until(deadline))
 	if err != nil {
-		return false
+		return err
 	}
-	_ = conn.Close()
-	return true
+	defer tcp.Close()
+	if err = tcp.SetDeadline(deadline); err != nil {
+		return err
+	}
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: loop})
+	if err != nil {
+		return err
+	}
+	defer udp.Close()
+	if err = udp.SetDeadline(deadline); err != nil {
+		return err
+	}
+
+	// PacketProto length, flags, connection ID, IPv4, network-order port.
+	var frame [11 + 16]byte
+	binary.LittleEndian.PutUint16(frame[:2], uint16(len(frame)-2))
+	binary.LittleEndian.PutUint16(frame[3:5], 1)
+	copy(frame[5:9], loop.To4())
+	binary.BigEndian.PutUint16(frame[9:11], uint16(udp.LocalAddr().(*net.UDPAddr).Port))
+	payload := frame[11:]
+	if _, err = rand.Read(payload); err != nil {
+		return err
+	}
+	if _, err = tcp.Write(frame[:]); err != nil {
+		return err
+	}
+	var packet [17]byte
+	n, peer, err := udp.ReadFromUDP(packet[:])
+	if err != nil {
+		return err
+	}
+	if !peer.IP.IsLoopback() || !bytes.Equal(packet[:n], payload) {
+		return fmt.Errorf("unexpected UDP probe request")
+	}
+	payload[0] ^= 0xff
+	if _, err = udp.WriteToUDP(payload, peer); err != nil {
+		return err
+	}
+	var result [len(frame)]byte
+	if _, err = io.ReadFull(tcp, result[:]); err != nil {
+		return err
+	}
+	if !bytes.Equal(result[:], frame[:]) {
+		return fmt.Errorf("unexpected UDP relay response")
+	}
+	return nil
+}
+
+func udpgwListenerHealthy(port int) bool {
+	return probeUdpgw(port, time.Now().Add(750*time.Millisecond)) == nil
 }
 
 func waitUdpgwReady(port int) error {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	deadline := time.Now().Add(8 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
+		attempt := time.Now().Add(750 * time.Millisecond)
+		if attempt.After(deadline) {
+			attempt = deadline
+		}
+		if lastErr = probeUdpgw(port, attempt); lastErr == nil {
 			return nil
 		}
-		lastErr = err
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(min(150*time.Millisecond, time.Until(deadline)))
 	}
-	return fmt.Errorf("UDPGW did not begin listening on %s: %v", addr, lastErr)
+	return fmt.Errorf("UDPGW loopback check failed on 127.0.0.1:%d: %w", port, lastErr)
 }
 
 func unitNameForPort(port int) string {
@@ -456,14 +523,12 @@ func reconcileSystemdUdpRelays(desired map[int]struct{}) error {
 	var sys sshSystem
 	startedNew := []int{}
 
-	// Bring every desired listener up before removing old ones. The common Save
-	// path is intentionally cheap: a listener previously owned by 4x-ui whose
-	// template is unchanged and whose TCP socket is healthy needs no systemctl
-	// call and no 8-second startup wait.
+	// Verify ownership and data flow before reusing a listener.
 	for _, port := range sortedPorts(desired) {
 		unit := unitNameForPort(port)
 		_, wasOld := old[port]
-		healthy := udpgwListenerHealthy(port)
+		active := unitActive(sys, unit)
+		healthy := active && !changed && udpgwListenerHealthy(port)
 		if wasOld && !changed && healthy {
 			continue
 		}
@@ -473,7 +538,6 @@ func reconcileSystemdUdpRelays(desired map[int]struct{}) error {
 		if out, enableErr := sys.run("systemctl", "enable", unit); enableErr != nil {
 			return fmt.Errorf("enable %s: %v: %s", unit, enableErr, strings.TrimSpace(out))
 		}
-		active := unitActive(sys, unit)
 		var out string
 		var startErr error
 		switch {
@@ -548,6 +612,7 @@ type udpRelayProc struct {
 }
 
 var (
+	udpSetupMu sync.Mutex
 	udpRelayMu sync.Mutex
 	udpRelays  = map[int]*udpRelayProc{} // key: UDPGW port
 )
@@ -637,6 +702,10 @@ func reconcileFallbackUdpRelays(desired map[int]struct{}) error {
 	sort.Ints(toStart)
 	for _, port := range toStart {
 		startUdpRelay(port)
+	}
+	// Check previously started fallback processes too, including one in
+	// restart backoff. Never return success just because it is in the map.
+	for _, port := range sortedPorts(desired) {
 		if err := waitUdpgwReady(port); err != nil {
 			return err
 		}
@@ -648,6 +717,8 @@ func reconcileFallbackUdpRelays(desired map[int]struct{}) error {
 // inbounds. The desired input is inboundID -> relayPort. Identical ports are
 // intentionally deduplicated so the default 7300 can be shared.
 func reconcileUdpRelays(desiredByInbound map[int]int) error {
+	udpSetupMu.Lock()
+	defer udpSetupMu.Unlock()
 	desired := map[int]struct{}{}
 	for _, port := range desiredByInbound {
 		if port > 0 && port <= 65535 {

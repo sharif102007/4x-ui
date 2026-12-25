@@ -665,7 +665,8 @@
             onlineClients: [],
             isRefreshEnabled: localStorage.getItem("isRefreshEnabled") === "true" ? true : false,
             refreshing: false,
-            refreshInterval: Number(localStorage.getItem("refreshInterval")) || 5000,
+            refreshInterval: [5000, 10000, 30000, 60000].includes(Number(localStorage.getItem("refreshInterval")))
+                ? Number(localStorage.getItem("refreshInterval")) : 5000,
             subSettings: {
                 enable : false,
                 subURI : '',
@@ -683,19 +684,29 @@
             loading(spinning = true) {
                 this.spinning = spinning;
             },
-            async getDBInbounds() {
-                this.refreshing = true;
-                const msg = await HttpUtil.post('/panel/inbound/list');
-                if (!msg.success) {
-                    this.refreshing = false;
-                    return;
+            getDBInbounds(afterSave = false) {
+                if (this._inboundRequest) {
+                    // A save must be reflected even if an earlier list is still loading.
+                    if (afterSave) this._reloadAfterSave = true;
+                    return this._inboundRequest;
                 }
-
-                await this.getOnlineUsers();
-                this.setInbounds(msg.obj);
-                setTimeout(() => {
+                clearTimeout(this._refreshTimer);
+                this.refreshing = true;
+                this._inboundRequest = (async () => {
+                    do {
+                        this._reloadAfterSave = false;
+                        const msg = await HttpUtil.post('/panel/inbound/list');
+                        if (msg.success) {
+                            await this.getOnlineUsers();
+                            this.setInbounds(msg.obj);
+                        }
+                    } while (this._reloadAfterSave && !this._isDestroyed);
+                })().finally(() => {
                     this.refreshing = false;
-                }, 500);
+                    this._inboundRequest = null;
+                    this.scheduleRefresh();
+                });
+                return this._inboundRequest;
             },
             async getOnlineUsers() {
                 const msg = await HttpUtil.post('/panel/inbound/onlines');
@@ -1303,7 +1314,7 @@
             async submit(url, data, model, isJson = false) {
                 const msg = isJson ? await HttpUtil.postWithModalJson(url, data, model) : await HttpUtil.postWithModal(url, data, model);
                 if (msg.success) {
-                    await this.getDBInbounds();
+                    await this.getDBInbounds(true);
                 }
                 return msg
             },
@@ -1512,29 +1523,30 @@
                 dbInbound = this.dbInbounds.find(row => row.id === dbInboundId);
                 txtModal.show('{{ i18n "pages.inbounds.inboundData" }}', JSON.stringify(dbInbound, null, 2));
             },
-            async startDataRefreshLoop() {
-                while (this.isRefreshEnabled) {
-                    try {
-                        await this.getDBInbounds();
-                    } catch (e) {
-                        console.error(e);
-                    }
-                    await PromiseUtil.sleep(this.refreshInterval);
-                }
+            scheduleRefresh(immediate = false) {
+                clearTimeout(this._refreshTimer);
+                if (!this.isRefreshEnabled || document.hidden || this.refreshing || this._isDestroyed) return;
+                this._refreshTimer = setTimeout(() => {
+                    this.getDBInbounds().catch(e => console.error(e));
+                }, immediate ? 0 : this.refreshInterval);
+            },
+            onVisibilityChange() {
+                this.scheduleRefresh(true);
             },
             toggleRefresh() {
                 localStorage.setItem("isRefreshEnabled", this.isRefreshEnabled);
-                if (this.isRefreshEnabled) {
-                    this.startDataRefreshLoop();
-                }
+                this.scheduleRefresh(true);
             },
             changeRefreshInterval() {
                 localStorage.setItem("refreshInterval", this.refreshInterval);
+                this.scheduleRefresh();
             },
             async manualRefresh() {
-                if (!this.refreshing) {
-                    this.spinning = true;
+                if (this.refreshing) return;
+                this.spinning = true;
+                try {
                     await this.getDBInbounds();
+                } finally {
                     this.spinning = false;
                 }
             },
@@ -1576,13 +1588,14 @@
             this.onResize();
             this.loading();
             this.getDefaultSettings();
-            if (this.isRefreshEnabled) {
-                this.startDataRefreshLoop();
-            }
-            else {
-                this.getDBInbounds();
-            }
+            document.addEventListener('visibilitychange', this.onVisibilityChange);
+            this.getDBInbounds().catch(e => console.error(e));
             this.loading(false);
+        },
+        beforeDestroy() {
+            clearTimeout(this._refreshTimer);
+            document.removeEventListener('visibilitychange', this.onVisibilityChange);
+            window.removeEventListener('resize', this.onResize);
         },
         computed: {
             total() {
