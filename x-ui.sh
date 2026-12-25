@@ -122,7 +122,7 @@ apply_panel_certificate() {
     fi
     # Never signal another process, a stale pidfile or a pre-upgrade binary.
     if [[ "$pid" =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef "$bin" ]] &&
-        [[ $(panel_timeout 3 "$bin" -v) == 1.2.2 ]] && kill -USR1 "$pid"; then
+        [[ $(panel_timeout 3 "$bin" -v) == 1.2.[23] ]] && kill -USR1 "$pid"; then
         LOGI "Requested live panel TLS reload. Xray and SSH stay running."
         return 0
     fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the extracted Linux release on a standard 4x-ui v1.2.0 or v1.2.1 systemd host.
+# Run from the extracted Linux release on a standard 4x-ui v1.2.0, v1.2.1 or v1.2.2 systemd host.
 set -euo pipefail
 umask 077
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -22,10 +22,10 @@ pid=$(require_service show "$unit" -p MainPID --value)
 [[ "$pid" =~ ^[1-9][0-9]*$ && "/proc/$pid/exe" -ef "$app" ]] || die 'Unexpected running executable.'
 folder=$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^XUI_DB_FOLDER=//p')
 [[ -z "$folder" || "$folder" -ef "$db" ]] || die 'Custom database directory detected. Use a manual upgrade.'
-[[ $("$src" -v) == 1.2.2 ]] || die 'Expected release 1.2.2.'
+[[ $("$src" -v) == 1.2.3 ]] || die 'Expected release 1.2.3.'
 previous=$("$app" -v)
-[[ "$previous" == 1.2.0 || "$previous" == 1.2.1 ]] || die "Expected v1.2.0 or v1.2.1, found $previous. No files changed."
-backup=$(mktemp -d /root/4x-ui-before-1.2.2.XXXXXXXX)
+[[ "$previous" == 1.2.0 || "$previous" == 1.2.1 || "$previous" == 1.2.2 ]] || die "Expected v1.2.0, v1.2.1 or v1.2.2, found $previous. No files changed."
+backup=$(mktemp -d /root/4x-ui-before-1.2.3.XXXXXXXX)
 echo "Keeping backup in $backup"
 cp -p -- "$app" "$backup/x-ui"
 cp -p -- "$menu" "$backup/menu"
@@ -53,12 +53,12 @@ cp -a -- "$db" "$backup/etc-x-ui"
 changed=1
 install -m 0755 -- "$new_menu" "$menu"
 install -m 0755 -- "$new_menu" "$bundled"
-echo "Starting v1.2.2 and checking service status..."
+echo "Starting v1.2.3 and checking service status..."
 mv -f -- "$stage" "$app"
 if require_service start "$unit" && sleep 5 && require_service is-active --quiet "$unit"; then
     changed=0
     stopped=0
-    echo "Panel v1.2.2 is running. Reload your panel and check Xray and SSH."
+    echo "Panel v1.2.3 is running. Reload your panel and check Xray and SSH."
 else
     echo 'Panel startup failed. Restoring the old executable. The database backup is kept separately.' >&2
     require_service stop "$unit"
