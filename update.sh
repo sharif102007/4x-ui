@@ -1016,8 +1016,22 @@ config_after_update() {
     fi
 }
 
+# A running Bash menu still reads its open file after a command returns.
+# Publish a checked copy by same-directory rename, never by overwriting it.
+replace_menu_file() {
+    local src="$1" target="$2" staged
+    [[ -s "$src" && -f "$src" && ! -L "$src" && ! -d "$target" ]] || return 1
+    staged=$(mktemp "${target}.new.XXXXXXXX") || return 1
+    if cat "$src" > "$staged" && bash -n "$staged" && chmod 0755 "$staged" &&
+        mv -f "$staged" "$target"; then
+        return 0
+    fi
+    rm -f "$staged"
+    return 1
+}
+
 update_x-ui() {
-    cd ${xui_folder%/x-ui}/
+    cd "${xui_folder%/x-ui}/" || exit 1
 
     if [ -f "${xui_folder}/x-ui" ]; then
         current_xui_version=$(${xui_folder}/x-ui -v)
@@ -1089,9 +1103,9 @@ update_x-ui() {
     fi
 
     echo -e "${green}Installing new x-ui version...${plain}"
-    tar zxvf x-ui-linux-$(arch).tar.gz > /dev/null 2>&1
+    tar zxf "x-ui-linux-$(arch).tar.gz" || _fail "Release extraction failed."
     rm x-ui-linux-$(arch).tar.gz -f > /dev/null 2>&1
-    cd x-ui > /dev/null 2>&1
+    cd x-ui || _fail "Missing release directory."
     chmod +x x-ui > /dev/null 2>&1
 
     # Go reports every 32-bit ARM variant as GOARCH=arm, so Xray must be
@@ -1102,15 +1116,16 @@ update_x-ui() {
         xray_binary="bin/xray-linux-arm"
     fi
 
-    chmod +x x-ui "${xray_binary}" > /dev/null 2>&1
+    chmod +x x-ui x-ui.sh "${xray_binary}" > /dev/null 2>&1
 
     echo -e "${green}Installing matching x-ui CLI script...${plain}"
     if [[ ! -f x-ui.sh ]]; then
         _fail "ERROR: Release archive is missing x-ui.sh"
     fi
-    cp -f x-ui.sh /usr/bin/x-ui
-    chmod +x ${xui_folder}/x-ui.sh > /dev/null 2>&1
-    chmod +x /usr/bin/x-ui > /dev/null 2>&1
+    replace_menu_file x-ui.sh /usr/bin/x-ui || {
+        echo "Failed to install the CLI. The previous menu was not overwritten." >&2
+        exit 1
+    }
     mkdir -p /var/log/x-ui > /dev/null 2>&1
 
     echo -e "${green}Changing owner...${plain}"

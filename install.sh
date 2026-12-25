@@ -832,8 +832,22 @@ config_after_install() {
     ${xui_folder}/x-ui migrate
 }
 
+# A running Bash menu still reads its open file after a command returns.
+# Publish a checked copy by same-directory rename, never by overwriting it.
+replace_menu_file() {
+    local src="$1" target="$2" staged
+    [[ -s "$src" && -f "$src" && ! -L "$src" && ! -d "$target" ]] || return 1
+    staged=$(mktemp "${target}.new.XXXXXXXX") || return 1
+    if cat "$src" > "$staged" && bash -n "$staged" && chmod 0755 "$staged" &&
+        mv -f "$staged" "$target"; then
+        return 0
+    fi
+    rm -f "$staged"
+    return 1
+}
+
 install_x-ui() {
-    cd ${xui_folder%/x-ui}/
+    cd "${xui_folder%/x-ui}/" || exit 1
 
     # Download resources
     if [ $# == 0 ]; then
@@ -884,10 +898,10 @@ install_x-ui() {
     fi
 
     # Extract resources and set permissions
-    tar zxvf x-ui-linux-$(arch).tar.gz
+    tar zxvf "x-ui-linux-$(arch).tar.gz" || exit 1
     rm x-ui-linux-$(arch).tar.gz -f
 
-    cd x-ui
+    cd x-ui || exit 1
     chmod +x x-ui
     chmod +x x-ui.sh
 
@@ -916,8 +930,10 @@ install_x-ui() {
         echo -e "${red}Release archive is missing x-ui.sh${plain}"
         exit 1
     fi
-    cp -f x-ui.sh /usr/bin/x-ui
-    chmod +x /usr/bin/x-ui
+    replace_menu_file x-ui.sh /usr/bin/x-ui || {
+        echo "Failed to install the CLI. The previous menu was not overwritten." >&2
+        exit 1
+    }
     mkdir -p /var/log/x-ui
     config_after_install
 

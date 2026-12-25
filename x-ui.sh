@@ -122,7 +122,7 @@ apply_panel_certificate() {
     fi
     # Never signal another process, a stale pidfile or a pre-upgrade binary.
     if [[ "$pid" =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef "$bin" ]] &&
-        [[ $(panel_timeout 3 "$bin" -v) == 1.2.[23] ]] && kill -USR1 "$pid"; then
+        [[ $(panel_timeout 3 "$bin" -v) == 1.2.[234] ]] && kill -USR1 "$pid"; then
         LOGI "Requested live panel TLS reload. Xray and SSH stay running."
         return 0
     fi
@@ -183,8 +183,25 @@ update() {
     bash <(curl -fsSL --connect-timeout 10 --max-time 45 https://raw.githubusercontent.com/sharif102007/4x-ui/main/update.sh)
     if [[ $? == 0 ]]; then
         LOGI "Update is complete, Panel has automatically restarted "
-        before_show_menu
+        if [[ $# == 0 ]]; then
+            read -rp "Press enter to open the updated menu: " temp || return 0
+            exec bash /usr/bin/x-ui
+        fi
     fi
+}
+
+# A running Bash menu still reads its open file after a command returns.
+# Publish a checked copy by same-directory rename, never by overwriting it.
+replace_menu_file() {
+    local src="$1" target="$2" staged
+    [[ -s "$src" && -f "$src" && ! -L "$src" && ! -d "$target" ]] || return 1
+    staged=$(mktemp "${target}.new.XXXXXXXX") || return 1
+    if cat "$src" > "$staged" && bash -n "$staged" && chmod 0755 "$staged" &&
+        mv -f "$staged" "$target"; then
+        return 0
+    fi
+    rm -f "$staged"
+    return 1
 }
 
 update_menu() {
@@ -198,24 +215,23 @@ update_menu() {
         return 0
     fi
 
-    local menu_tmp="/usr/bin/x-ui.tmp.$$"
+    local menu_tmp
+    menu_tmp=$(mktemp /usr/bin/x-ui.download.XXXXXXXX) || return 1
     if ! curl -fLR --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2 \
         -o "${menu_tmp}" https://raw.githubusercontent.com/sharif102007/4x-ui/main/x-ui.sh; then
         rm -f "${menu_tmp}"
         echo -e "${red}Failed to update the menu.${plain}"
         return 1
     fi
-    if ! bash -n "${menu_tmp}"; then
-        rm -f "${menu_tmp}"
-        echo -e "${red}Downloaded menu script is invalid; keeping the current menu.${plain}"
+    if ! replace_menu_file "$menu_tmp" /usr/bin/x-ui; then
+        rm -f "$menu_tmp"
+        LOGE "Invalid download or menu installation failed. Keeping the current menu."
         return 1
     fi
-    chmod +x "${menu_tmp}"
-    mv -f "${menu_tmp}" /usr/bin/x-ui
-    # Keep the copy inside the panel directory in sync when it exists.
-    if [[ -d "${xui_folder}" ]]; then
-        cp -f /usr/bin/x-ui "${xui_folder}/x-ui.sh"
-        chmod +x "${xui_folder}/x-ui.sh"
+    rm -f "$menu_tmp"
+    if [[ -d "$xui_folder" ]] && ! replace_menu_file /usr/bin/x-ui "$xui_folder/x-ui.sh"; then
+        LOGW "Updated the CLI, but could not sync the bundled menu."
+        return 1
     fi
     echo -e "${green}Menu update successful.${plain}"
     exit 0
@@ -532,30 +548,41 @@ reset_config() {
 }
 
 check_config() {
-    local info=$(${xui_folder}/x-ui setting -show true)
-    if [[ $? != 0 ]]; then
-        LOGE "get current settings error, please check logs"
-        show_menu
-        return
+    local info
+    if ! info=$(panel_timeout 10 "$xui_folder/x-ui" setting -show true); then
+        LOGE "Could not read the current settings. Check the panel logs."
+        return 1
     fi
     LOGI "${info}"
 
     local existing_webBasePath=$(echo "$info" | grep -Eo 'webBasePath: .+' | awk '{print $2}')
     local existing_port=$(echo "$info" | grep -Eo 'port: .+' | awk '{print $2}')
-    local existing_cert=$(${xui_folder}/x-ui setting -getCert true | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
-    local server_ip=$(curl -s --max-time 3 https://api.ipify.org)
-    if [ -z "$server_ip" ]; then
-        server_ip=$(curl -s --max-time 3 https://4.ident.me)
+    local cert_info existing_cert domain server_ip
+    if ! cert_info=$(panel_timeout 10 "$xui_folder/x-ui" setting -getCert true); then
+        LOGE "Could not read the certificate settings."
+        return 1
     fi
-
+    existing_cert=$(printf '%s\n' "$cert_info" | awk -F': ' '/^cert:/ {print $2; exit}')
     if [[ -n "$existing_cert" ]]; then
-        local domain=$(basename "$(dirname "$existing_cert")")
-
+        domain=$(basename "$(dirname "$existing_cert")")
         if [[ "$domain" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
             echo -e "${green}Access URL: https://${domain}:${existing_port}${existing_webBasePath}${plain}"
-        else
-            echo -e "${green}Access URL: https://${server_ip}:${existing_port}${existing_webBasePath}${plain}"
+            return 0
         fi
+    fi
+    server_ip=$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null) ||
+        server_ip=""
+    if [[ -z "$server_ip" ]]; then
+        server_ip=$(curl -fsS --max-time 3 https://4.ident.me 2>/dev/null) || server_ip=""
+    fi
+    if [[ -z "$server_ip" ]]; then
+        LOGW "Public IP unavailable. Replace SERVER_IP with your server address."
+        server_ip=SERVER_IP
+    elif [[ "$server_ip" == *:* ]]; then
+        server_ip="[$server_ip]"
+    fi
+    if [[ -n "$existing_cert" ]]; then
+        echo -e "${green}Access URL: https://${server_ip}:${existing_port}${existing_webBasePath}${plain}"
     else
         echo -e "${red}⚠ WARNING: No SSL certificate configured!${plain}"
         echo -e "${yellow}You can get a Let's Encrypt certificate for your IP address (valid ~6 days, auto-renews).${plain}"
@@ -850,19 +877,6 @@ enable_bbr() {
         echo -e "${green}BBR has been enabled successfully.${plain}"
     else
         echo -e "${red}Failed to enable BBR. Please check your system configuration.${plain}"
-    fi
-}
-
-update_shell() {
-    curl --connect-timeout 10 --max-time 45 -fLRo /usr/bin/x-ui -z /usr/bin/x-ui https://github.com/sharif102007/4x-ui/raw/main/x-ui.sh
-    if [[ $? != 0 ]]; then
-        echo ""
-        LOGE "Failed to download script, Please check whether the machine can connect Github"
-        before_show_menu
-    else
-        chmod +x /usr/bin/x-ui
-        LOGI "Upgrade script succeeded, Please rerun the script"
-        before_show_menu
     fi
 }
 
